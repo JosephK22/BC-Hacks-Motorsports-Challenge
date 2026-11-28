@@ -28,7 +28,6 @@ Usage
 Needs fastsim.py and team_submission.py in the same folder.
 """
 import argparse
-import copy
 import csv
 import importlib.util
 import json
@@ -42,9 +41,12 @@ from collections import deque
 from datetime import datetime
 
 import sys
+
+# Make fastsim.py (same folder) importable however this file is started.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fastsim  # noqa: E402
 
+# The strategy template, the braking-zone starts (m) and the lift distances (m) the search may use.
 HERE = os.path.dirname(os.path.abspath(__file__))
 STRATEGY = os.path.join(HERE, "team_submission.py")
 ZONES = [28, 96, 132, 235, 270, 348, 425, 484, 559, 677, 698, 772, 849, 858, 925]
@@ -54,6 +56,7 @@ _SCS = None  # scenarios, loaded once per worker process
 
 
 def _init_worker(data_dir):
+    """Runs once in every worker process: ignore Ctrl+C (the parent handles it) and load the data."""
     global _SCS
     if mp.current_process().name != "MainProcess":
         import signal  # Ctrl+C in the console is handled by the parent only
@@ -62,6 +65,7 @@ def _init_worker(data_dir):
 
 
 def _fresh_strategy(params):
+    """A brand-new copy of team_submission.py (fresh state) with these settings patched in."""
     spec = importlib.util.spec_from_file_location("strat", STRATEGY)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -96,6 +100,7 @@ def evaluate(params, scs=None):
 
 # ---------------------------------------------------------------- zone table
 def _zone_job(args):
+    """Measure one corner: lift only before zone z, L metres early, and report time lost / SoC saved."""
     z, L = args
     sc = next(s for s in _SCS if s.name == "ds5_time_optimal")  # flat-out-ish driver
 
@@ -113,6 +118,7 @@ def _zone_job(args):
 
 
 def build_zone_table(pool, path, log=print):
+    """Cost/benefit of every (corner, lift distance) pair, measured once and cached in path."""
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -144,6 +150,7 @@ def make_plan(lifts, table):
 
 
 def random_settings(rng):
+    """A completely random candidate: lift distances per corner plus random strategy settings."""
     lifts = {}
     for z in ZONES:
         l1 = rng.choice([0, 0] + L_GRID)
@@ -164,6 +171,7 @@ def random_settings(rng):
 
 
 def mutate(st, rng):
+    """A copy of candidate st with 1-3 small random changes (used to refine the best one)."""
     st = json.loads(json.dumps(st))
     st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
     st.setdefault("MIN_LEVEL", 0)
@@ -195,6 +203,7 @@ def mutate(st, rng):
 
 
 def to_params(st, table):
+    """Turn a search candidate into the exact values written into the strategy's PARAMS block."""
     plan = make_plan(st["lifts"], table)
     return {
         "TARGET_SOC": st["TARGET_SOC"], "V_GUARD": st["V_GUARD"],
@@ -206,10 +215,11 @@ def to_params(st, table):
     }
 
 
-_TABLE = None
+_TABLE = None  # the zone table, set once per worker process by _init_all
 
 
 def _eval_settings(st):
+    """Worker job: score one candidate. Returns (proxy, public, details, candidate, params)."""
     st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
     p = to_params(st, _TABLE)
     proxy, pub, det = evaluate(p)
@@ -217,6 +227,7 @@ def _eval_settings(st):
 
 
 def _init_all(data_dir, table):
+    """Worker initialiser for the search: load the data and keep the zone table."""
     global _TABLE
     _init_worker(data_dir)
     _TABLE = table
@@ -224,21 +235,22 @@ def _init_all(data_dir, table):
 
 # ---------------------------------------------------------------- output
 def write_strategy(params, out_path):
+    """Copy team_submission.py to out_path with its PARAMS block replaced by these settings."""
     with open(STRATEGY, encoding="utf-8") as f:
         src = f.read()
     plan_txt = ",\n".join(f"    ({z}, {L}, {p})" for z, L, p in params["ZONE_PLAN"])
     block = (
         "# --- PARAMS START ---\n"
-        f"TARGET_SOC = {params['TARGET_SOC']}\n"
-        f"LIFT_MIN_M = {params['LIFT_MIN_M']}\n"
-        "TIGHT_CORNER_M = 40.0\n"
-        f"V_GUARD = {params['V_GUARD']}\n"
-        f"V_FILT_ALPHA = {params['V_FILT_ALPHA']}\n"
-        f"RATE_LAPS = {params['RATE_LAPS']}\n"
-        f"EFFICIENT_LEVEL = {params['EFFICIENT_LEVEL']}\n"
-        f"ESCALATE_LAPS = {params['ESCALATE_LAPS']}\n"
-        f"MIN_LEVEL = {params.get('MIN_LEVEL', 0)}\n"
-        "# (braking-zone start [m], lift distance [m], SoC saved per lap [%])\n"
+        f"TARGET_SOC = {params['TARGET_SOC']}  # aim to finish the stint with at least this SoC (%)\n"
+        f"LIFT_MIN_M = {params['LIFT_MIN_M']}  # end the cue this far before the braking zone (m)\n"
+        "TIGHT_CORNER_M = 40.0  # no cue in corners tighter than this radius (m)\n"
+        f"V_GUARD = {params['V_GUARD']}  # lift if smoothed pack voltage falls below this (V)\n"
+        f"V_FILT_ALPHA = {params['V_FILT_ALPHA']}  # voltage smoothing: weight of the newest sample\n"
+        f"RATE_LAPS = {params['RATE_LAPS']}  # laps used to estimate consumption rate\n"
+        f"EFFICIENT_LEVEL = {params['EFFICIENT_LEVEL']}  # normally only use the first N ZONE_PLAN entries\n"
+        f"ESCALATE_LAPS = {params['ESCALATE_LAPS']}  # allow the rest of ZONE_PLAN only in the last N laps\n"
+        f"MIN_LEVEL = {params.get('MIN_LEVEL', 0)}  # always use at least the first N ZONE_PLAN entries\n"
+        "# (braking-zone start [m], lift distance [m], SoC saved per lap [%]), most efficient first\n"
         f"ZONE_PLAN = [\n{plan_txt},\n]\n"
         "# --- PARAMS END ---"
     )
@@ -259,12 +271,13 @@ def _atomic_write(path, text):
 
 
 def show(tag, proxy, pub, det):
+    """Print one result line, listing any scenario that failed a safety gate."""
     fails = [k for k, (_, s) in det.items() if s != "PASS"]
     print(f"{tag} proxy {proxy:6.2f} | public {pub:6.2f}" + (f" | FAILS: {fails}" if fails else ""))
 
 
 # ---------------------------------------------------------------- helpers
-DEFAULT_DATA_DIR = os.path.dirname(HERE)   # repo root: track.csv + BC_Hacks_*.csv
+DEFAULT_DATA_DIR = fastsim.DEFAULT_DATA_DIR   # repo root: track.csv + BC_Hacks_*.csv
 
 
 def _resolve_dir(data_dir):
@@ -285,18 +298,22 @@ def _norm_settings(st):
 
 
 def _details_json(det):
+    """Per-scenario (score, status) tuples -> JSON-friendly lists."""
     return {k: [v[0], v[1]] for k, v in det.items()}
 
 
 def _failing(det):
+    """Names of the scenarios that did not PASS."""
     return [k for k, v in det.items() if v[1] != "PASS"]
 
 
 def _now_iso():
+    """Current local time, e.g. 2026-11-28T16:30:00-07:00."""
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _thin(hist, cap=500):
+    """Halve the progress history (keeping the last point) until it has at most cap points."""
     while len(hist) > cap:
         hist[:] = hist[0:-1:2] + [hist[-1]]
     return hist
@@ -315,6 +332,7 @@ def _main_scs(data_dir):
         return _MAIN_SCS[key]
 
 
+# Columns of results_log.csv (one row per candidate tried).
 LOG_HEADER = ["timestamp", "tries_total", "proxy", "public", "all_pass", "failing", "settings_json"]
 
 
@@ -348,7 +366,11 @@ def _read_log(path):
 
 # ---------------------------------------------------------------- background runner
 class SearchRunner:
-    """Continuous Monte Carlo search in a background thread (see PLAN.md A2)."""
+    """Continuous Monte Carlo search in a background thread (used by app.py and --forever).
+
+    start() / stop() control it and status() returns a JSON-safe progress snapshot.
+    The best result is saved to best_params.json + team_submission_tuned.py as soon as
+    it is found, and every try is appended to results_log.csv so a later run resumes."""
 
     def __init__(self, data_dir=None, workers=None, seed=None, state_dir=None,
                  out_name="team_submission_tuned.py"):
@@ -366,6 +388,7 @@ class SearchRunner:
 
     # -- state
     def _reset_state(self):
+        """Clear the per-session progress (called at construction and at every start)."""
         self._running = False
         self._phase = "idle"
         self._tries = 0
@@ -379,6 +402,7 @@ class SearchRunner:
         self._error = None
 
     def _say(self, msg):
+        """Add a timestamped line to the log shown in the app."""
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         with self._lock:
             self._log.append(line)
@@ -389,6 +413,7 @@ class SearchRunner:
 
     # -- public API
     def start(self):
+        """Start searching in the background (does nothing if a search is already running)."""
         old = self._thread
         if old is not None and old.is_alive():
             if self._stop.is_set():
@@ -408,6 +433,7 @@ class SearchRunner:
         self._thread.start()
 
     def stop(self, wait=False):
+        """Ask the search to stop after the current batch; wait=True blocks until it has."""
         t = self._thread
         if t is not None and t.is_alive():
             self._stop.set()
@@ -418,6 +444,7 @@ class SearchRunner:
                 t.join()
 
     def status(self):
+        """Snapshot of the progress (phase, tries, rate, baseline, best, log) as plain JSON data."""
         with self._lock:
             now = time.time()
             if self._t_start is None:
@@ -439,6 +466,7 @@ class SearchRunner:
 
     # -- thread body
     def _run(self):
+        """Thread body: run one session and report any crash to the app instead of dying silently."""
         try:
             self._session()
         except BaseException as e:  # noqa: BLE001 - report anything to the UI
@@ -455,6 +483,8 @@ class SearchRunner:
             self._say("Stopped.")
 
     def _session(self):
+        """One search session: zone table -> baseline / resume -> search until stopped."""
+        # Work out where the state files live (zone_table.json falls back to the shipped copy).
         ctx = mp.get_context("spawn")
         rng = random.Random(self.seed)
         os.makedirs(self.state_dir, exist_ok=True)
@@ -528,11 +558,14 @@ class SearchRunner:
             self._say("Searching...")
             last_note = time.time()
             while not self._stop.is_set():
+                # One batch: ~30% brand-new random candidates, the rest tweaks of the best so far.
                 with self._lock:
                     bs = self._best_settings
                 cands = [random_settings(rng) if (bs is None or rng.random() < 0.3) else mutate(bs, rng)
                          for _ in range(self.workers * 2)]
                 results = list(pool.imap_unordered(_eval_settings, cands))
+
+                # Count every result, queue it for the log, and save it at once if it is a new best.
                 for proxy, pub, det, st, params in results:
                     with self._lock:
                         self._tries += 1
@@ -552,7 +585,7 @@ class SearchRunner:
                             _thin(self._history)
                         self._save_best(best, st, best_path, out_path)
                         self._say(f"New best: proxy {proxy:.2f}, public {pub:.2f} (try {tt})")
-                # flush log
+                # Append the batch to results_log.csv (kept in memory and retried if the file is locked).
                 try:
                     with open(log_path, "a", newline="", encoding="utf-8") as f:
                         w = csv.writer(f)
@@ -565,6 +598,8 @@ class SearchRunner:
                     if len(pending) > 5000:
                         pending = pending[-5000:]
                     self._say(f"Could not write results_log.csv ({e}); will retry.")
+
+                # A progress line in the log every 30 s.
                 if time.time() - last_note > 30:
                     last_note = time.time()
                     st_ = self.status()
@@ -575,6 +610,7 @@ class SearchRunner:
             pool.join()
 
     def _save_best(self, best, settings, best_path, out_path):
+        """Write best_params.json and regenerate team_submission_tuned.py for a new best."""
         data = {"proxy": best["proxy"], "public": best["public"], "details": best["details"],
                 "params": best["params"], "settings": settings, "found_at": best["found_at"],
                 "tries_total_at": best["tries_total_at"]}
@@ -607,6 +643,7 @@ def _strategy_params(strategy, state_dir=None):
 
 
 def _lap_scenario(data_dir, file_name):
+    """Load one race file as a Scenario plus its no-cue trace (cached; only plain .csv names)."""
     data_dir = _resolve_dir(data_dir)
     if os.path.basename(file_name) != file_name or not file_name.lower().endswith(".csv"):
         raise ValueError(f"bad file name: {file_name!r}")
@@ -640,6 +677,8 @@ def _pick_auto_lap(tr, track_len):
 
 
 def lap_view(data_dir, file_name, lap, strategy="best", state_dir=None):
+    """One lap of a race file, with and without the strategy (speed, SoC, time, cue) for the app."""
+    # Run the whole race with the strategy, then pick the lap to show.
     sc, otr = _lap_scenario(data_dir, file_name)
     mod = _fresh_strategy(_strategy_params(strategy, state_dir))
     m = fastsim.simulate(sc, mod.step, trace=True)
@@ -650,6 +689,7 @@ def lap_view(data_dir, file_name, lap, strategy="best", state_dir=None):
     lap = int(lap)
     if lap < 1 or lap > sc.logged_laps:
         raise ValueError(f"lap must be 1..{sc.logged_laps}")
+    # Keep only that lap's samples and return them next to the no-cue run.
     idx = [i for i, l in enumerate(tr["lap"]) if l == lap]
     pick = lambda arr: [round(arr[i], 3) for i in idx]  # noqa: E731
     s, status = fastsim.score(sc, m)
@@ -669,6 +709,7 @@ def lap_view(data_dir, file_name, lap, strategy="best", state_dir=None):
 
 
 def check_scores(data_dir, strategy="best", state_dir=None):
+    """Score the saved best ("best") or the untuned file ("current") on every scenario."""
     scs = _main_scs(_resolve_dir(data_dir))
     proxy, pub, det = evaluate(_strategy_params(strategy, state_dir), scs)
     return {"proxy": proxy, "public": pub, "details": _details_json(det)}
@@ -676,6 +717,7 @@ def check_scores(data_dir, strategy="best", state_dir=None):
 
 # ---------------------------------------------------------------- CLI
 def main():
+    """Command-line search: random search + refine, then write the winner if it beats the saved one."""
     ap = argparse.ArgumentParser(description="Monte Carlo tuner for team_submission.py")
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
                     help="folder with track.csv and BC_Hacks_*.csv (default: the repo root)")
@@ -694,6 +736,7 @@ def main():
     t0 = time.time()
     ctx = mp.get_context("spawn")
 
+    # 0. Corner cost/benefit table (cached after the first run).
     with ctx.Pool(a.workers, initializer=_init_worker, initargs=(a.data_dir,)) as pool:
         table = build_zone_table(pool, os.path.join(HERE, "zone_table.json"))
 
@@ -726,6 +769,7 @@ def main():
                         show(f"  [{done:4d}] better", proxy, pub, det)
                 done += len(batch)
 
+    # 3. Report the winner and save it - unless best_params.json already holds something better.
     proxy, pub, det, st, params = best
     print("\n=== BEST ===")
     show("", proxy, pub, det)
@@ -750,10 +794,11 @@ def main():
         {"proxy": proxy, "public": pub, "details": _details_json(det), "params": params,
          "settings": st, "found_at": _now_iso(), "tries_total_at": a.samples + a.refine}, indent=1))
     print(f"\nWrote {a.out} and best_params.json  ({time.time() - t0:.0f} s total)")
-    print(f"Check it with:  python official_test.py --strategy {a.out} --data-dir \"{a.data_dir}\"")
+    print(f"Check it with:  python fastsim.py --strategy {a.out}")
 
 
 def forever(a):
+    """--forever: run SearchRunner in the console, printing its log until Ctrl+C."""
     runner = SearchRunner(data_dir=a.data_dir, workers=a.workers, seed=a.seed, out_name=a.out)
     runner.start()
     last = None

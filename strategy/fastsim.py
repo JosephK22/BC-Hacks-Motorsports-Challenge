@@ -1,5 +1,6 @@
 """
-fastsim.py - fast copy of the simulator and scoring in test.py.
+fastsim.py - fast copy of the simulator and scoring in the organizers' test.py
+(kept here as official_test.py).
 
 Same physics and scoring as test.py's simulate_trace() / evaluate_scenario(),
 but it reads the data into plain lists once instead of using pandas row by
@@ -16,6 +17,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATA_DIR = os.path.dirname(HERE)
 
+# Race and car constants - these must match official_test.py exactly or the scores drift.
 TOTAL_LAPS = 22
 DT_S = 0.10
 PACK_CAPACITY_KWH = 5.04
@@ -31,6 +33,7 @@ CRR = 0.015
 G = 9.81
 R_PACK_NOM_OHM = 0.50
 
+# The 5 public datasets: (scenario name, file, battery-resistance multiplier, score weight).
 PUBLIC_DATASETS = [
     ("ds1_unmanaged", "BC_Hacks_unmanaged_energy.csv", 1.00, 1.0),
     ("ds2_lift_coast", "BC_Hacks_Lift_and_cost.csv", 1.00, 1.0),
@@ -46,10 +49,12 @@ STRESS_DATASETS = [
     ("stress_ds5_highIR", "BC_Hacks_time_optimized.csv", 1.25, 2.5 / 3),
 ]
 
+# Open-circuit voltage curve of the pack: SoC fraction (x) -> volts (y), linearly interpolated.
 _OCV_XP = [0.00, 0.05, 0.15, 0.50, 0.85, 1.00]
 _OCV_FP = [392.0, 448.0, 476.0, 508.0, 556.0, 588.0]
 
 
+# Linear interpolation of x on the (xp, fp) curve, clamped at both ends (like numpy.interp).
 def _interp(x, xp, fp):
     if x <= xp[0]:
         return fp[0]
@@ -59,14 +64,17 @@ def _interp(x, xp, fp):
     return fp[-1]
 
 
+# Keep x inside [lo, hi].
 def _clip(x, lo, hi):
     return lo if x < lo else hi if x > hi else x
 
 
+# Pack open-circuit voltage (V) at a given state of charge (%).
 def ocv(soc_pct):
     return _interp(_clip(soc_pct / 100.0, 0.0, 1.0), _OCV_XP, _OCV_FP)
 
 
+# float(s), or NaN when the cell is blank or not a number (like pandas does).
 def _num(s):
     try:
         return float(s)
@@ -76,6 +84,7 @@ def _num(s):
 
 def load_clean_csv(filepath):
     """Same cleaning rules as test.py. Returns {column: list}."""
+    # Skip any text before the header row (some files have a preamble or LaTeX-escaped "\_").
     with open(filepath, "rb") as f:
         raw = f.read()
     for marker in (b"time\\_s", b"time_s", b"lap\\_distance\\_m", b"lap_distance_m"):
@@ -85,6 +94,8 @@ def load_clean_csv(filepath):
     else:
         idx = 0
     text = raw[idx:].decode("utf-8", errors="ignore").replace("\\_", "_")
+
+    # Parse the CSV, dropping blank lines and rows with the wrong number of fields.
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     reader = csv.reader(io.StringIO("\n".join(lines)))
     header = next(reader)
@@ -95,6 +106,9 @@ def load_clean_csv(filepath):
         for h, v in zip(header, r):
             cols[h].append(v if h == "stint_phase" else _num(v))
     n = len(rows)
+
+    # Drop rows missing key values, then cut the file where time (telemetry) or lap
+    # distance (track) jumps backwards, i.e. where a second recording was appended.
     if "time_s" in cols:
         need = ["time_s", "lap_distance_m", "speed_kmh", "soc_pct"]
         keep = [i for i in range(n) if not any(math.isnan(cols[c][i]) for c in need)]
@@ -116,6 +130,7 @@ class Scenario:
     """One dataset, pre-converted to arrays, with its unmodified-run stats cached."""
 
     def __init__(self, name, df, track_ctx, ir_scale, weight):
+        # Copy the columns the simulator needs into plain lists.
         self.name, self.ir_scale, self.weight = name, ir_scale, weight
         self.n = len(df["lap"])
         self.track_ctx = track_ctx
@@ -129,22 +144,33 @@ class Scenario:
         self.glat = df["g_lat"]
         self.glong = df["g_long"]
         self.power = df["dc_power_kw"]
+
+        # Energy used in each 0.1 s step, the starting SoC, and how many laps were logged.
         cum = df["cum_energy_kwh"]
         self.d_energy = [max(0.0, cum[0])] + [max(0.0, cum[i] - cum[i - 1]) for i in range(1, self.n)]
         self.soc0 = float(df["soc_pct"][0])
         self.logged_laps = max(1, max(self.lap))
+
+        # Battery resistance per row: the hidden-test style file raises it only in its
+        # noisy / low-SoC phases; every other file uses one value for the whole run.
         ph = [str(p) for p in df.get("stint_phase", [])]
         if any(p.startswith("PHASE") for p in ph):
             hi = ("PHASE4_NOISY_HIGH_IR", "PHASE5_LOW_SOC_ENDGAME")
             self.r_int = [R_PACK_NOM_OHM * (1.25 if p in hi else 1.0) for p in ph]
         else:
             self.r_int = [R_PACK_NOM_OHM * ir_scale] * self.n
+
+        # Which per-metre track row each sample uses, and the run with no lift cues at all
+        # (the baseline every score is compared against).
         last = len(track_ctx) - 1
         self.trk_idx = [int(_clip(round(0.0 if math.isnan(x) else x), 0, last)) for x in self.lap_dist]
         self.orig = simulate(self, lambda a, b: {"lift_cue": 0})
 
 
 def simulate(sc, step_fn, trace=False):
+    """Replay one scenario, asking step_fn for a lift cue every 0.1 s; returns the metrics
+    the scorer needs (and, with trace=True, every sample for plotting)."""
+    # Set up the run: results are scaled to a full 22-lap stint, counters start at zero.
     stint_scale = TOTAL_LAPS / float(sc.logged_laps)
     soc = sc.soc0
     cum_e = 0.0
@@ -162,6 +188,7 @@ def simulate(sc, step_fn, trace=False):
         tr = {k: [] for k in ("lap", "lap_dist", "speed_kmh", "ref_speed_kmh",
                               "cue", "soc", "v_term", "power_kw", "time_s")}
     for i in range(n):
+        # Build the telemetry the strategy sees (voltage from the previous step's current).
         trk = sc.track_ctx[sc.trk_idx[i]]
         r = sc.r_int[i]
         i_prev = sc.cur[i]
@@ -173,9 +200,11 @@ def simulate(sc, step_fn, trace=False):
             "bus_current_a": i_prev, "soc_pct": round(soc, 3), "cum_energy_kwh": round(cum_e, 4),
             "g_lat": sc.glat[i], "g_long": sc.glong[i], "total_laps": sc.logged_laps,
         }
+        # Ask the strategy for this step's cue.
         out = step_fn(tel, trk) or {}
         cue = 1 if int(out.get("lift_cue", 0)) > 0 else 0
 
+        # Chatter: count cue on/off switches within 90 m of a brake zone (more than 2 is penalised).
         d_brk = trk["dist_to_next_brake_m"]
         if d_brk <= 90.0:
             if cue != prev_cue:
@@ -186,6 +215,7 @@ def simulate(sc, step_fn, trace=False):
             sw = 0
         prev_cue = cue
 
+        # Spatial accuracy: a cue is "right" when it is 10-85 m before a brake zone and not braking.
         win = (10.0 <= d_brk <= 85.0) and (sc.brk[i] == 0)
         if cue and win:
             tp += 1
@@ -194,6 +224,8 @@ def simulate(sc, step_fn, trace=False):
         elif win:
             fn += 1
 
+        # Car physics for this step: braking follows the log; a lift coasts against drag,
+        # rolling resistance and grade; otherwise the car catches back up to the logged speed.
         ref_v = sc.speed[i] / 3.6
         if sc.brk[i] > 1.0:
             v = ref_v
@@ -210,6 +242,8 @@ def simulate(sc, step_fn, trace=False):
             p_kw = min(P_DC_LIMIT_KW, max(0.0, sc.power[i]) + 0.15 * catch)
             de = sc.d_energy[i] + (0.15 * catch * DT_S) / 3600.0
 
+        # Advance time (slower than logged = more time), then the battery: terminal voltage
+        # under this power draw, energy used and the new SoC.
         ratio = max(0.75, min(1.10, v / max(1.0, ref_v)))
         t_sim += DT_S / ratio
         vo = ocv(soc)
@@ -218,6 +252,9 @@ def simulate(sc, step_fn, trace=False):
         v_term = vo - i_bus * r
         cum_e += de
         soc -= de / PACK_CAPACITY_KWH * 100.0
+
+        # Record the sample (trace mode only) and track the worst voltage, peak power and
+        # how far the energy use strays from an even spend over the stint.
         if trace:
             tr["lap"].append(sc.lap[i])
             tr["lap_dist"].append(sc.lap_dist[i])
@@ -234,6 +271,7 @@ def simulate(sc, step_fn, trace=False):
             max_p = p_kw
         sq += (cum_e - (i + 1) / n * e_target_total) ** 2
 
+    # Summarise the run, normalised to a full 22-lap stint.
     prec = tp / max(1, tp + fp)
     rec = tp / max(1, tp + fn)
     res = {
@@ -250,6 +288,7 @@ def simulate(sc, step_fn, trace=False):
 
 def score(sc, m):
     """Same 85-point scoring as test.py's evaluate_scenario()."""
+    # Safety gates: running the pack below 2% SoC, under 392 V or over 75 kW scores 0.
     o = sc.orig
     fails = []
     if m["norm_final_soc"] < MIN_SOC_RESERVE_PCT:
@@ -260,6 +299,8 @@ def score(sc, m):
         fails.append("Power")
     if fails:
         return 0.0, ",".join(fails)
+    # Pace (45): lose points for each second over 3 s slower than the no-cue run.
+    # Energy (25): SoC saved vs the no-cue run. Ergonomics (15): little chatter + well-placed cues.
     dt = m["norm_time_s"] - o["norm_time_s"]
     pace = 45.0 * _clip(1.0 - max(0.0, dt - 3.0) / 30.0, 0.0, 1.0)
     gain = max(0.0, m["norm_final_soc"] - o["norm_final_soc"])
@@ -285,6 +326,7 @@ def load_track_ctx(data_dir):
 
 
 def load_scenarios(data_dir, include_stress=True):
+    """All public (and optionally stress) scenarios; each CSV file is read only once."""
     track_ctx = load_track_ctx(data_dir)
     sets = list(PUBLIC_DATASETS) + (list(STRESS_DATASETS) if include_stress else [])
     cache = {}
@@ -297,7 +339,7 @@ def load_scenarios(data_dir, include_stress=True):
 
 
 if __name__ == "__main__":
-    # Self-check: score team_submission.py on the public sets (compare with test.py)
+    # Self-check: score a strategy file on every scenario and print the public weighted score.
     import argparse, importlib.util, time
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
@@ -308,11 +350,13 @@ if __name__ == "__main__":
     t0 = time.time()
     tot = wt = 0.0
     for sc in scs:
+        # Load the strategy afresh for every scenario so no state carries over (as test.py does).
         spec = importlib.util.spec_from_file_location("strat", a.strategy)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         s, status = score(sc, simulate(sc, mod.step))
         print(f"{sc.name:<20} {status:<8} {s:6.2f}")
+        # Only the public scenarios count toward the printed score; stress ones are shown for info.
         if not sc.name.startswith("stress"):
             tot += s * sc.weight
             wt += sc.weight

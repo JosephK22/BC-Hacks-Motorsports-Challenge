@@ -14,11 +14,14 @@ How it works
 4. NO FLICKER: once a lift starts before a corner it is held until the brakes
    come on; noisy voltage is smoothed.
 
-The block between PARAMS START / PARAMS END is rewritten by mc_optimize.py.
+The block between PARAMS START / PARAMS END is rewritten by mc_optimize.py
+(team_submission_tuned.py is this file with the tuned values filled in).
 """
 
+# Length of one lap of the track (m).
 LAP_M = 993.85
 
+# Tunable settings - mc_optimize.py replaces everything between these two markers.
 # --- PARAMS START ---
 TARGET_SOC = 8.0        # aim to finish the stint with at least this SoC (%)
 LIFT_MIN_M = 10.0       # end the cue this far before the braking zone (m)
@@ -39,13 +42,17 @@ ZONE_PLAN = [
 ]
 # --- PARAMS END ---
 
+# Where each braking zone starts on the lap (m), in lap order.
 BRAKE_STARTS = [28, 96, 132, 235, 270, 348, 425, 484, 559, 677, 698, 772, 849, 858, 925]
 
+# State kept between calls: starting SoC, how many ZONE_PLAN entries are active ("level"),
+# SoC at the start of each lap, whether a lift is being held, and the smoothed voltage.
 _s = {"soc0": None, "level": 0, "last_lap": None, "lap_soc": {}, "latched": False,
       "v_filt": None, "first_lap": None}
 
 
 def _next_zone(lap_dist):
+    """Start of the next braking zone ahead of lap_dist (wraps to the first one after the last)."""
     for z in BRAKE_STARTS:
         if z >= lap_dist:
             return z
@@ -54,6 +61,7 @@ def _next_zone(lap_dist):
 
 def _replan(tel):
     """Called at the start of each lap: pick how many ZONE_PLAN entries to use."""
+    # Remember this lap's starting SoC and work out how many laps are left.
     s = _s
     lap, soc = tel["lap"], tel["soc_pct"]
     s["lap_soc"][lap] = soc
@@ -62,17 +70,27 @@ def _replan(tel):
     laps_left = total - done
     if laps_left <= 0:
         return
+
+    # On the very first lap there is no history yet, so start with the minimum plan.
     if done < 1:
         s["level"] = min(MIN_LEVEL, len(ZONE_PLAN))
         return
+
+    # Measured SoC use per lap over the last RATE_LAPS laps.
     first = max(1, lap - RATE_LAPS)
     if first in s["lap_soc"] or s["first_lap"] == 1:
         measured = (s["lap_soc"].get(first, s["soc0"]) - soc) / (lap - first)  # %/lap
     else:
         # Playback started mid-stint (no lap history): assume a full pack at lap 1.
         measured = (100.0 - soc) / done
+
+    # Add back what our current lifts save to get the driver's "unmanaged" use, then work out
+    # how much we must save per lap to finish at TARGET_SOC.
     unmanaged = measured + sum(p for _, _, p in ZONE_PLAN[: s["level"]])
     need_per_lap = (TARGET_SOC - (soc - unmanaged * laps_left)) / laps_left
+
+    # Turn on ZONE_PLAN entries (most efficient first) until the saving is enough; the less
+    # efficient entries are only allowed in the last ESCALATE_LAPS laps.
     cap = len(ZONE_PLAN) if laps_left <= ESCALATE_LAPS else min(EFFICIENT_LEVEL, len(ZONE_PLAN))
     level, saved = 0, 0.0
     while saved < need_per_lap and level < cap:
@@ -82,6 +100,8 @@ def _replan(tel):
 
 
 def step(telemetry, track):
+    """One 10 Hz decision: return {"lift_cue": 1} to ask the driver to lift, else 0."""
+    # First call: remember where the stint started. New lap: re-plan the lifts.
     s = _s
     tel = telemetry
     if s["soc0"] is None:
@@ -91,26 +111,28 @@ def step(telemetry, track):
         s["last_lap"] = tel["lap"]
         _replan(tel)
 
+    # Smooth the pack voltage so sensor noise does not trigger the guard.
     v = tel["bus_voltage_v"]
     s["v_filt"] = v if s["v_filt"] is None else (1 - V_FILT_ALPHA) * s["v_filt"] + V_FILT_ALPHA * v
 
     d = track["dist_to_next_brake_m"]
     braking = tel["brake_pct"] > 0 or track["braking_zone"] == 1
 
-    # 1. Safety suppress
+    # 1. Safety suppress: never cue while braking or in a tight corner.
     if braking or track["corner_radius_m"] < TIGHT_CORNER_M:
         s["latched"] = False
         return {"lift_cue": 0}
 
-    # 3. Voltage guard
+    # 3. Voltage guard: lift right away if the voltage is close to the cutoff.
     if s["v_filt"] < V_GUARD:
         return {"lift_cue": 1}
 
+    # Too close to the braking zone: end the cue here.
     if d < LIFT_MIN_M:
         s["latched"] = False
         return {"lift_cue": 0}
 
-    # 2. Lift distance for the upcoming corner this lap
+    # 2. Lift distance for the upcoming corner this lap (0 = this corner is not in the plan).
     zone = _next_zone(tel["lap_distance_m"])
     lift_m = 0.0
     for z, L, _ in ZONE_PLAN[: s["level"]]:
@@ -119,5 +141,5 @@ def step(telemetry, track):
     if lift_m and d <= lift_m:
         s["latched"] = True
 
-    # 4. Hold until braking
+    # 4. Hold the lift until braking starts, so the light does not flicker.
     return {"lift_cue": 1 if s["latched"] else 0}
