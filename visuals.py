@@ -24,7 +24,6 @@ class WheelCueState:
 def generate_fallback_track(num_points: int = 500, lap_length_m: float = 993.85) -> pd.DataFrame:
     """Generates a closed-loop FS UK style circuit (993.85 m) if track.csv is not present."""
     t = np.linspace(0.0, 2.0 * np.pi, num_points, endpoint=False)
-    # Closed smooth multi-corner loop scaled roughly to ~993.85 m perimeter
     x = 135.0 * np.cos(t) + 38.0 * np.cos(2.0 * t - 0.5) - 18.0 * np.sin(3.0 * t)
     z = 95.0 * np.sin(t) + 28.0 * np.sin(2.0 * t + 0.3) + 14.0 * np.cos(3.0 * t)
 
@@ -35,21 +34,21 @@ def generate_fallback_track(num_points: int = 500, lap_length_m: float = 993.85)
     total_raw = max(cum_dist[-1] + seg_len[-1], 1e-6)
     lap_distance_m = cum_dist * (lap_length_m / total_raw)
 
-    # Approximate curvature
     ddx = np.gradient(dx)
     ddz = np.gradient(dz)
     denom = np.power(np.hypot(dx, dz), 3) + 1e-6
     curv = np.abs(dx * ddz - dz * ddx) / denom
     curv_norm = curv / (np.max(curv) + 1e-9)
 
-    # Mark high-curvature entries as braking zones
     braking_zone = ((curv_norm > 0.42) & (np.gradient(curv_norm) > -0.02)).astype(int)
-    sector = np.where(lap_distance_m < lap_length_m / 3.0, 1,
-                      np.where(lap_distance_m < 2.0 * lap_length_m / 3.0, 2, 3))
+    sector = np.where(
+        lap_distance_m < lap_length_m / 3.0,
+        1,
+        np.where(lap_distance_m < 2.0 * lap_length_m / 3.0, 2, 3),
+    )
     grade_pct = 2.2 * np.sin(t * 2.0) - 1.1 * np.cos(t)
     ref_speed_kmh = np.clip(158.0 - 82.0 * curv_norm, 55.0, 165.0)
 
-    # Distance to next braking zone along lap
     dist_to_next_brake = np.full(num_points, 120.0)
     brake_dists = lap_distance_m[braking_zone == 1]
     if len(brake_dists) > 0:
@@ -122,10 +121,6 @@ def evaluate_wheel_cues(
     manual_red_led: Optional[bool] = None,
     manual_buzzer: Optional[bool] = None,
 ) -> WheelCueState:
-    """
-    Computes steering-wheel Blue LED (lift-and-coast), Red LED (warning/limit),
-    and Buzzer state from telemetry + track context, with optional manual/data overrides.
-    """
     dist_brake = float(track_info.get("dist_to_next_brake_m", 999.0))
     braking = int(track_info.get("braking_zone", 0)) == 1
     brake_pct = float(telemetry.get("brake_pct", 0.0))
@@ -134,11 +129,9 @@ def evaluate_wheel_cues(
     volt_v = float(telemetry.get("bus_voltage_v", 504.0))
     power_kw = float(telemetry.get("dc_power_kw", 0.0))
 
-    # Lift-and-coast window: 15m - 75m prior to braking zone when not actively braking
     auto_lift = (not braking) and (brake_pct < 2.0) and (15.0 <= dist_brake <= 75.0) and (speed_kmh > 75.0)
     lift_active = auto_lift if manual_lift_override is None else manual_lift_override
 
-    # Critical / warning conditions for Red LED & Buzzer
     near_voltage_floor = volt_v <= 398.0
     low_soc = soc_pct <= 5.0
     high_power = power_kw >= 68.0
@@ -147,7 +140,6 @@ def evaluate_wheel_cues(
     blue_led = lift_active if manual_blue_led is None else manual_blue_led
     red_led = (near_voltage_floor or low_soc or high_power or hard_braking) if manual_red_led is None else manual_red_led
 
-    # Buzzer triggers cleanly on lift-cue transition/window or urgent low-voltage/SoC
     auto_buzzer = lift_active or near_voltage_floor or (soc_pct <= 3.0)
     buzzer_on = auto_buzzer if manual_buzzer is None else manual_buzzer
 
@@ -196,7 +188,6 @@ class BuzzerAudioEngine:
             sr = 22050
             dur = 0.25
             t = np.linspace(0, dur, int(sr * dur), endpoint=False)
-            # Crisp square-ish pulse wave with smooth envelope
             wave = 0.22 * np.sign(np.sin(2.0 * np.pi * freq_hz * t))
             env = np.clip(np.minimum(t / 0.01, (dur - t) / 0.01), 0.0, 1.0)
             samples = (wave * env * 32767).astype(np.int16)
@@ -244,13 +235,13 @@ def build_telemetry_stream(
         if records:
             return records
 
-    # Realistic 22-lap synthetic stint along the 993.85 m track
     dt = 0.1
     stream: List[Dict[str, float]] = []
     lap = 1
     lap_dist = 0.0
     total_dist = 0.0
     time_s = 0.0
+    speed = 110.0
     soc = 88.0
     energy_kwh = 0.0
     pack_kwh = 5.04
@@ -261,7 +252,6 @@ def build_telemetry_stream(
         braking = t_info["braking_zone"] == 1
         ref_spd = t_info["ref_speed_kmh"]
 
-        # Smooth stint progression from 88% down toward ~6% SoC
         stint_progress = total_dist / (22.0 * lap_length_m)
         target_soc = 88.0 - 81.5 * stint_progress
 
@@ -278,7 +268,7 @@ def build_telemetry_stream(
         else:
             throttle = 85.0 if speed < ref_spd else 45.0
             brake = 0.0
-            speed = min(162.0, ref_spd + 6.0 * math.sin(time_s * 0.7))
+            speed = min(162.0, max(55.0, ref_spd + 6.0 * math.sin(time_s * 0.7)))
             power_kw = min(74.0, max(12.0, (throttle / 100.0) * 62.0 + 4.0 * math.sin(time_s * 1.3)))
 
         energy_kwh += power_kw * (dt / 3600.0)
@@ -307,6 +297,10 @@ def build_telemetry_stream(
             lap += 1
 
     return stream
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
 
 
 def draw_minimap(
@@ -348,17 +342,14 @@ def draw_minimap(
     if len(pts) > 1:
         pygame.draw.lines(surface, (95, 110, 135), True, pts, 5)
 
-    # Highlight braking zone segments in red-orange
     brakes = track_df["braking_zone"].values
     for i in range(len(pts)):
         if brakes[i] == 1:
             pygame.draw.circle(surface, (235, 90, 55), pts[i], 3)
 
-    # Start/finish line marker
     if pts:
         pygame.draw.circle(surface, (240, 240, 240), pts[0], 5)
 
-    # Moving car marker
     cx, cy = to_px(car_x, car_z)
     marker_color = (45, 175, 255) if lift_active else (255, 215, 50)
     pygame.draw.circle(surface, marker_color, (cx, cy), 8)
@@ -377,7 +368,6 @@ def draw_steering_wheel_and_dashboard(
     font_md: pygame.font.Font,
     font_sm: pygame.font.Font,
 ) -> None:
-    # 1. Dashboard cluster above/behind the wheel
     dash_rect = pygame.Rect(cx - 290, 22, 580, 128)
     pygame.draw.rect(surface, (14, 18, 26), dash_rect, border_radius=12)
     pygame.draw.rect(surface, (55, 72, 98), dash_rect, width=2, border_radius=12)
@@ -401,11 +391,12 @@ def draw_steering_wheel_and_dashboard(
     )
     surface.blit(batt_txt, (dash_rect.x + 18, dash_rect.y + 84))
 
-    # Throttle & Brake vertical bars on dashboard right
     thr = max(0.0, min(1.0, telemetry["throttle_pct"] / 100.0))
     brk = max(0.0, min(1.0, telemetry["brake_pct"] / 100.0))
-    for label, val, col, bx in [("THR", thr, (55, 215, 115), dash_rect.right - 88),
-                                ("BRK", brk, (235, 65, 65), dash_rect.right - 44)]:
+    for label, val, col, bx in [
+        ("THR", thr, (55, 215, 115), dash_rect.right - 88),
+        ("BRK", brk, (235, 65, 65), dash_rect.right - 44),
+    ]:
         pygame.draw.rect(surface, (30, 38, 52), (bx, dash_rect.y + 22, 24, 76), border_radius=4)
         fill_h = int(76 * val)
         if fill_h > 0:
@@ -414,20 +405,16 @@ def draw_steering_wheel_and_dashboard(
             )
         surface.blit(font_sm.render(label, True, (180, 195, 215)), (bx - 2, dash_rect.y + 102))
 
-    # 2. Rotating FSAE/F1 Steering Wheel
     wheel_surf = pygame.Surface((460, 360), pygame.SRCALPHA)
     wcx, wcy = 230, 185
 
-    # Outer butterfly/rounded-rect wheel body
     body_rect = pygame.Rect(wcx - 175, wcy - 105, 350, 210)
     pygame.draw.rect(wheel_surf, (28, 32, 40), body_rect, border_radius=46)
     pygame.draw.rect(wheel_surf, (85, 96, 115), body_rect, width=5, border_radius=46)
 
-    # Center hub & grips
     pygame.draw.rect(wheel_surf, (20, 24, 30), (wcx - 85, wcy - 68, 170, 136), border_radius=18)
     pygame.draw.rect(wheel_surf, (50, 62, 80), (wcx - 85, wcy - 68, 170, 136), width=2, border_radius=18)
 
-    # BLUE LEDs (Left & Right lift-and-coast light bars on steering wheel)
     blue_fill = (35, 170, 255) if cues.blue_led else (22, 42, 68)
     blue_glow = (120, 215, 255) if cues.blue_led else (40, 68, 105)
     for lx in [wcx - 142, wcx + 114]:
@@ -436,7 +423,6 @@ def draw_steering_wheel_and_dashboard(
     wheel_surf.blit(font_sm.render("BLUE", True, (135, 215, 255)), (wcx - 144, wcy - 76))
     wheel_surf.blit(font_sm.render("BLUE", True, (135, 215, 255)), (wcx + 112, wcy - 76))
 
-    # RED LEDs (Top-left & Top-right alert LEDs on steering wheel)
     red_fill = (255, 55, 65) if cues.red_led else (68, 24, 28)
     red_glow = (255, 140, 145) if cues.red_led else (110, 42, 48)
     for rx in [wcx - 72, wcx + 44]:
@@ -445,12 +431,17 @@ def draw_steering_wheel_and_dashboard(
     wheel_surf.blit(font_sm.render("RED LED", True, (255, 145, 150)), (wcx - 82, wcy - 24))
     wheel_surf.blit(font_sm.render("RED LED", True, (255, 145, 150)), (wcx + 34, wcy - 24))
 
-    # BUZZER module integrated on center-bottom of steering wheel
     buz_bg = (255, 195, 40) if cues.buzzer_on else (38, 42, 52)
     buz_txt_col = (15, 18, 24) if cues.buzzer_on else (165, 175, 190)
     buz_rect = pygame.Rect(wcx - 64, wcy + 12, 128, 42)
     pygame.draw.rect(wheel_surf, buz_bg, buz_rect, border_radius=8)
-    pygame.draw.rect(wheel_surf, (255, 220, 110) if cues.buzzer_on else (75, 85, 105), buz_rect, width=2, border_radius=8)
+    pygame.draw.rect(
+        wheel_surf,
+        (255, 220, 110) if cues.buzzer_on else (75, 85, 105),
+        buz_rect,
+        width=2,
+        border_radius=8,
+    )
     buz_label = f"BUZZER {'ON' if cues.buzzer_on else 'OFF'}"
     buz_render = font_sm.render(buz_label, True, buz_txt_col)
     wheel_surf.blit(buz_render, buz_render.get_rect(center=buz_rect.center))
@@ -458,7 +449,6 @@ def draw_steering_wheel_and_dashboard(
     rotated = pygame.transform.rotozoom(wheel_surf, -steer_angle_deg, 1.0)
     surface.blit(rotated, rotated.get_rect(center=(cx, cy)))
 
-    # Cue status banner just below the wheel
     banner_color = (35, 170, 255) if cues.blue_led else ((255, 75, 75) if cues.red_led else (110, 215, 145))
     mode_surf = font_md.render(f"CUE STATE: {cues.mode_label}", True, banner_color)
     surface.blit(mode_surf, mode_surf.get_rect(center=(cx, cy + 195)))
@@ -468,6 +458,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="EV FSAE/F1 Driver POV + Minimap + Steering Wheel Cue Simulator")
     parser.add_argument("--track", type=str, default=None, help="Path to track.csv")
     parser.add_argument("--telemetry", type=str, default=None, help="Path to telemetry CSV (optional)")
+    parser.add_argument("--speed", type=float, default=0.25, help="Initial playback speed multiplier (default: 0.25)")
     parser.add_argument("--mute", action="store_true", help="Mute synthesized buzzer audio")
     args = parser.parse_args()
 
@@ -485,10 +476,11 @@ def main() -> None:
     audio = BuzzerAudioEngine()
 
     idx = 0
+    step_accum = 0.0
     paused = False
-    playback_speed = 1.0
+    playback_speed = max(0.015625, min(8.0, float(args.speed)))
+    smooth_steer_deg = 0.0
 
-    # Manual / external data override states so you can test any LED/buzzer/telemetry condition on demand
     manual_lift: Optional[bool] = None
     manual_blue: Optional[bool] = None
     manual_red: Optional[bool] = None
@@ -496,8 +488,11 @@ def main() -> None:
     injected_volt_override: Optional[float] = None
     injected_soc_override: Optional[float] = None
 
+    # Base step rate (steps per real second at 1.0x): kept moderate so [ and ] feel clear
+    base_steps_per_sec = 3.0
+
     while True:
-        dt = clock.tick(60) / 1000.0
+        dt = min(clock.tick(60) / 1000.0, 0.05)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -512,7 +507,7 @@ def main() -> None:
                 elif event.key == pygame.K_SPACE:
                     paused = not paused
                 elif event.key == pygame.K_LEFTBRACKET:
-                    playback_speed = max(0.25, playback_speed * 0.5)
+                    playback_speed = max(0.015625, playback_speed * 0.5)
                 elif event.key == pygame.K_RIGHTBRACKET:
                     playback_speed = min(8.0, playback_speed * 2.0)
                 elif event.key == pygame.K_b:
@@ -524,22 +519,36 @@ def main() -> None:
                 elif event.key == pygame.K_l:
                     manual_lift = None if manual_lift is not None else True
                 elif event.key == pygame.K_v:
-                    # Toggle low-voltage sag near 392V cutoff
                     injected_volt_override = None if injected_volt_override is not None else 393.5
                 elif event.key == pygame.K_s:
-                    # Toggle critical low SoC (2.8%)
                     injected_soc_override = None if injected_soc_override is not None else 2.8
                 elif event.key == pygame.K_c:
-                    # Clear all overrides
                     manual_lift = manual_blue = manual_red = manual_buzzer = None
                     injected_volt_override = injected_soc_override = None
 
         if not paused and len(stream) > 0:
-            # Advance ~10 Hz telemetry steps scaled by playback_speed
-            idx = (idx + max(1, int(round(playback_speed * 0.16 * 60 * dt)))) % len(stream)
+            step_accum += playback_speed * base_steps_per_sec * dt
+            while step_accum >= 1.0:
+                idx = (idx + 1) % len(stream)
+                step_accum -= 1.0
 
-        frame = dict(stream[idx])
-        track_info = dict(frame.pop("_track"))
+        f0 = dict(stream[idx])
+        t0 = dict(f0.pop("_track"))
+        next_idx = (idx + 1) % len(stream) if len(stream) > 0 else 0
+        f1 = dict(stream[next_idx])
+        t1 = dict(f1.pop("_track"))
+        alpha = max(0.0, min(1.0, step_accum)) if not paused else 0.0
+
+        # Smoothly interpolate position, speed, and curvature between adjacent frames
+        frame = dict(f0)
+        frame["speed_kmh"] = lerp(float(f0["speed_kmh"]), float(f1["speed_kmh"]), alpha)
+        frame["lap_distance_m"] = lerp(float(f0["lap_distance_m"]), float(f1["lap_distance_m"]), alpha)
+
+        track_info = dict(t0)
+        track_info["pos_x_m"] = lerp(float(t0["pos_x_m"]), float(t1["pos_x_m"]), alpha)
+        track_info["pos_z_m"] = lerp(float(t0["pos_z_m"]), float(t1["pos_z_m"]), alpha)
+        track_info["curvature_inv_m"] = lerp(float(t0["curvature_inv_m"]), float(t1["curvature_inv_m"]), alpha)
+
         if injected_volt_override is not None:
             frame["bus_voltage_v"] = injected_volt_override
         if injected_soc_override is not None:
@@ -555,23 +564,27 @@ def main() -> None:
         )
         audio.update(cues.buzzer_on, cues.buzzer_freq_hz, mute=args.mute)
 
-        # Subtle steering angle derived from curvature
-        steer_deg = max(-35.0, min(35.0, float(track_info.get("curvature_inv_m", 0.0)) * 900.0))
+        target_steer_deg = max(-35.0, min(35.0, float(track_info.get("curvature_inv_m", 0.0)) * 900.0))
+        # Rate-limit wheel turning speed so it turns smoothly rather than snapping
+        max_turn_rate_deg_per_sec = max(12.0, 95.0 * playback_speed)
+        delta_steer = target_steer_deg - smooth_steer_deg
+        max_step = max_turn_rate_deg_per_sec * dt
+        if abs(delta_steer) <= max_step:
+            smooth_steer_deg = target_steer_deg
+        else:
+            smooth_steer_deg += math.copysign(max_step, delta_steer)
 
-        # Background POV (horizon, road/track ahead, and side barriers)
         screen.fill((12, 15, 22))
         horizon_y = 260
         pygame.draw.rect(screen, (20, 28, 44), (0, 0, 1240, horizon_y))
         pygame.draw.line(screen, (70, 90, 120), (0, horizon_y), (1240, horizon_y), 2)
 
-        # Perspective track lane lines ahead of driver POV
         road_poly = [(455, horizon_y), (785, horizon_y), (1180, 740), (60, 740)]
         pygame.draw.polygon(screen, (34, 38, 46), road_poly)
         pygame.draw.line(screen, (220, 220, 220), (455, horizon_y), (60, 740), 4)
         pygame.draw.line(screen, (220, 220, 220), (785, horizon_y), (1180, 740), 4)
         pygame.draw.line(screen, (245, 195, 55), (620, horizon_y), (620, 740), 3)
 
-        # Minimap in top-right corner
         minimap_rect = pygame.Rect(910, 22, 308, 250)
         draw_minimap(
             screen,
@@ -583,7 +596,6 @@ def main() -> None:
             font=font_sm,
         )
 
-        # Steering wheel + dashboard centered in driver POV
         draw_steering_wheel_and_dashboard(
             screen,
             cx=620,
@@ -591,27 +603,26 @@ def main() -> None:
             telemetry=frame,
             track_info=track_info,
             cues=cues,
-            steer_angle_deg=steer_deg,
+            steer_angle_deg=smooth_steer_deg,
             font_lg=font_lg,
             font_md=font_md,
             font_sm=font_sm,
         )
 
-        # Controls & data injection panel (bottom-left)
-        ctrl_rect = pygame.Rect(20, 545, 340, 175)
-        pygame.draw.rect(screen, (16, 20, 28), ctrl_rect, border_radius=10)
-        pygame.draw.rect(screen, (55, 70, 95), ctrl_rect, width=2, border_radius=10)
+        ctrl_rect = pygame.Rect(20, 525, 365, 195)
+        pygame.draw.rect(surface=screen, color=(16, 20, 28), rect=ctrl_rect, border_radius=10)
+        pygame.draw.rect(surface=screen, color=(55, 70, 95), rect=ctrl_rect, width=2, border_radius=10)
         controls_lines = [
-            f"CONTROLS (Speed: {playback_speed:.2f}x | {'PAUSED' if paused else 'PLAY'})",
-            "[SPACE] Pause/Resume   [[ / ]] Speed",
-            "[L] Toggle Lift Cue   [Z] Toggle Buzzer",
-            "[B] Toggle Blue LED   [R] Toggle Red LED",
-            "[V] Inject 393.5V Sag  [S] Inject 2.8% SoC",
-            "[C] Clear All Overrides",
+            f"SPEED: {playback_speed:.4g}x ({base_steps_per_sec * playback_speed:.2f} step/s) | {'PAUSED' if paused else 'PLAY'}",
+            f"FRAME: {idx}/{len(stream)}   [SPACE] Pause",
+            "[[ / ]] Slower / Faster   [L] Lift Cue",
+            "[B] Blue LED   [R] Red LED   [Z] Buzzer",
+            "[V] 393.5V Sag   [S] 2.8% SoC   [C] Clear",
+            f"ACTIVE FILE: {os.path.abspath(__file__)}",
         ]
         for i, line in enumerate(controls_lines):
             col = (210, 225, 245) if i == 0 else (155, 172, 195)
-            screen.blit(font_sm.render(line, True, col), (ctrl_rect.x + 12, ctrl_rect.y + 10 + i * 25))
+            screen.blit(font_sm.render(line, True, col), (ctrl_rect.x + 12, ctrl_rect.y + 10 + i * 28))
 
         pygame.display.flip()
 
