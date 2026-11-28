@@ -1,0 +1,74 @@
+LIFT-AND-COAST OPTIMIZER - START HERE
+=====================================
+
+WHAT THIS IS
+A small app that runs on YOUR computer (nothing is sent to the internet).
+It looks for the best "lift and coast" settings for the electric race car,
+and writes them into a strategy file you can submit.
+
+WHERE THINGS ARE
+This is the "strategy" folder of the team repository. The drive data (track.csv and
+the BC_Hacks_*.csv files) lives in the repository root, one folder up - the app finds
+it automatically. See INTEGRATION.md for how the streamer and the visuals use the
+strategy.
+
+HOW TO START
+1. Double-click  run_app.bat   (or open a terminal in this "strategy" folder and
+   type:  python app.py ).
+2. A black window opens (leave it open) and your web browser opens the app at
+   http://127.0.0.1:8765
+   If the browser does not open, type that address into the browser yourself.
+
+THE FOUR TABS (a yellow/green bar at the top always tells you where you stand)
+1. Raw data       - the drive data files. Nothing to do here; look around if you like.
+2. Track map      - the circuit. Red parts are braking zones. Nothing to do here.
+3. Run optimizer  - the main page. Press the big green "Start search" button. The
+                    computer tries thousands of settings and keeps the best one. A hint
+                    box tells you when it is safe to stop (no improvement for a while).
+                    Press the red "Stop search" button when you are happy.
+4. Best strategy  - shows ONLY the winning strategy: its score on the public data
+                    (out of 85), its safety checks, what it does on a lap of the track,
+                    and a "How to submit" box. It refreshes by itself when a better
+                    strategy is found. "Explore other races" is optional.
+
+Two scores, in plain words:
+  Score on public data (/85) - what the 5 public race files give.
+  Safety-checked score       - the same, plus 3 harder battery tests that stand in for
+                               the judges' hidden test. The search uses this one to pick
+                               the winner.
+
+HOW TO SUBMIT
+1. Press "Stop search" (tab 3).
+2. On GitHub choose Add file > Upload files and upload the whole "strategy" folder - or
+   just team_submission_tuned.py and best_params.json. Skip results_log.csv and
+   __pycache__. The "Open strategy folder" button (top right of the app) opens the
+   folder for you.
+3. Tell your teammates to pull.
+The file that gets submitted is team_submission_tuned.py. It is rewritten
+automatically every time a better strategy is found.
+
+HOW LONG TO LET IT RUN
+Longer is better, but the first few minutes give most of the gain. When tab 3 says
+"Safe to stop", you can stop. Progress is saved (best_params.json, results_log.csv);
+if you start again later it carries on from the best result so far.
+
+HOW TO STOP
+- Click "Stop search" in tab 3 (it finishes the current batch, then stops).
+- To close the app completely: click in the black window and press Ctrl+C, or just
+  close that window. Any search that is running is stopped.
+
+CHECK YOUR RESULT (optional, recommended before submitting)
+Open a terminal in this "strategy" folder and run:
+   python fastsim.py --strategy team_submission_tuned.py
+It prints the score for each dataset. To see the cues on a data file:
+   python strategy_bridge.py ../BC_Hacks_unmanaged_energy.csv
+
+IF SOMETHING GOES WRONG
+- "python is not recognized": install Python from python.org and tick
+  "Add Python to PATH".
+- The page says the optimizer is unavailable: make sure mc_optimize.py and
+  fastsim.py are in the same folder as app.py.
+- Files missing in the Data tab: track.csv and the BC_Hacks_*.csv files must be in
+  the repository root (the folder that contains the "strategy" folder).
+- Port busy: the app automatically tries the next port; read the address
+  printed in the black window.
