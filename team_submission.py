@@ -18,7 +18,7 @@ The plain DEFAULT ALGORITHM from the challenge brief (lift 35 m -> 10 m before
 every braking zone, nothing else; 42.53 / 85) is kept in params/default.json:
     python simulate.py --params params/default.json
 Change the numbers here, or try values without editing via
-simulate.py --set / --params, or search for better ones with tune.py.
+simulate.py --set / --params, or search for better ones with optimize.py.
 """
 
 LAP_M = 993.85

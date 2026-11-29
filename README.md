@@ -11,7 +11,6 @@ replays the simulated laps with the score on screen.
 | `simulate.py` | Runs the algorithm through test.py's simulator, prints the score, saves laps + scores to `sim_laps/`. |
 | `visualskinky.py` | Cockpit visualiser: replays `sim_laps/` with score panel, coast zones on the minimap, low-battery warning. |
 | `test.py` | The organisers' judging harness, unmodified. |
-| `tune.py` | Older simple search (random + tweaks); `optimize.py` replaces it. |
 | `data/` | `track.csv`, the 5 public datasets, and the 3 HID test laps in `data/hid/`. |
 | `params/` | `default.json`, `best.json` (current best), `history.jsonl` (every adopted improvement). |
 
