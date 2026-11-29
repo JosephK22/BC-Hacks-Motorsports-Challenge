@@ -7,9 +7,7 @@ import serial
 SERIAL_PORT = "/dev/cu.usbmodem5C843005561"
 BAUD_RATE = 115200
 CSV_FILE = "BC_Hacks_Lift_and_cost.csv"
-BOOT_WAIT_S = 3
-ACK_TIMEOUT_S = 6
-ACK_ATTEMPTS = 3
+BOOT_WAIT_S = 3.5
 SEND_INTERVAL_S = 0.1
 
 
@@ -21,31 +19,16 @@ def connect():
     print(f"Error opening serial port: {e}")
     sys.exit(1)
   print(
-      f"Waiting {BOOT_WAIT_S} seconds for ESP32-S3 boot & serial"
-      " initialization..."
+      f"Waiting {BOOT_WAIT_S} seconds for ESP32-S3 boot & USB initialization..."
   )
   time.sleep(BOOT_WAIT_S)
   ser.reset_input_buffer()
+  ser.reset_output_buffer()
   return ser
 
 
-def handshake(ser):
-  for attempt in range(1, ACK_ATTEMPTS + 1):
-    print(f"Sending INIT_START (attempt {attempt}/{ACK_ATTEMPTS})...")
-    ser.write(b"INIT_START\n")
-    deadline = time.time() + ACK_TIMEOUT_S
-    while time.time() < deadline:
-      resp = ser.readline().decode("utf-8", errors="ignore").strip()
-      if not resp:
-        continue
-      print(f"ESP32 response: {resp}")
-      if "ACK" in resp:
-        return True
-  return False
-
-
 def drain(ser):
-  """Read and print echo lines sent back by the ESP32 to confirm data arrival."""
+  """Read and print echo lines sent back by the ESP32."""
   while ser.in_waiting:
     line = ser.readline().decode("utf-8", errors="ignore").strip()
     if line:
@@ -63,12 +46,7 @@ def main():
     ser.close()
     sys.exit(1)
 
-  if not handshake(ser):
-    print("No ACK from ESP32. Check USB CDC settings, baud rate, and wiring.")
-    ser.close()
-    sys.exit(1)
-
-  print("ACK received. Starting hardware-in-the-loop (HIL) data stream...")
+  print("Starting hardware-in-the-loop (HIL) telemetry stream...")
   try:
     for _, row in df.iterrows():
       payload = (
