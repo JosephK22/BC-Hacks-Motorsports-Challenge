@@ -26,17 +26,17 @@ LAP_M = 993.85
 
 # Tunable settings - mc_optimize.py replaces everything between these two markers.
 # --- PARAMS START ---
-TARGET_SOC = 7.21  # aim to finish the stint with at least this SoC (%)
+TARGET_SOC = 7.41  # aim to finish the stint with at least this SoC (%)
 LIFT_MIN_M = 12.9  # end the cue this far before the braking zone (m)
 TIGHT_CORNER_M = 40.0  # no cue in corners tighter than this radius (m)
-V_GUARD = 419.8  # lift if smoothed pack voltage falls below this (V)
-V_FILT_ALPHA = 0.33  # voltage smoothing: weight of the newest sample
+V_GUARD = 415.9  # lift if smoothed pack voltage falls below this (V)
+V_FILT_ALPHA = 0.52  # voltage smoothing: weight of the newest sample
 RATE_LAPS = 1  # laps used to estimate consumption rate
 EFFICIENT_LEVEL = 8  # normally only use the first N ZONE_PLAN entries
-ESCALATE_LAPS = 1  # allow the rest of ZONE_PLAN only in the last N laps
+ESCALATE_LAPS = 3  # allow the rest of ZONE_PLAN only in the last N laps
 MIN_LEVEL = 2  # always use at least the first N ZONE_PLAN entries
 V_FLOOR = 0.0  # voltage budget: keep projected end-of-stint sag above this (V); 0 = off
-V_SOC_GAIN = 1.47  # voltage budget: extra SoC (%) saved per volt short
+V_SOC_GAIN = 1.8  # voltage budget: extra SoC (%) saved per volt short
 # (braking-zone start [m], lift distance [m], SoC saved per lap [%]), most efficient first
 ZONE_PLAN = [
     (132, 85, 0.034),
