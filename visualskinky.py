@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import sys
@@ -156,6 +157,12 @@ def evaluate_wheel_cues(
     """
     if force_mode in ("POWER", "COAST"):
         providing_power = (force_mode == "POWER")
+    elif "lift_cue" in telemetry:
+        # Simulated laps from simulate.py: show exactly what the strategy decided,
+        # with braking as its own state so it never shows as POWER.
+        if int(telemetry["lift_cue"]) == 0 and float(telemetry.get("brake_pct", 0.0)) > 0.0:
+            return WheelCueState(mode_label="BRAKE")  # all LEDs and buzzer off
+        providing_power = int(telemetry["lift_cue"]) == 0
     else:
         dist_zone = float(track_info.get("dist_to_next_brake_m", 999.0))
         throttle_pct = float(telemetry.get("throttle_pct", 0.0))
@@ -237,18 +244,22 @@ def build_telemetry_stream(
         for i, r in df.iterrows():
             dist = float(r.get("lap_distance_m", (i * 4.5) % lap_length_m))
             t_info = sample_track_at_distance(track_df, dist, lap_length_m)
-            records.append({
+            rec = {
                 "time_s": float(r.get("time_s", i * 0.1)),
                 "lap": int(r.get("lap", 1)),
                 "lap_distance_m": dist,
                 "speed_kmh": float(r.get("speed_kmh", 110.0)),
                 "throttle_pct": float(r.get("throttle_pct", 70.0)),
-                "brake_pct": 0.0,
+                "brake_pct": float(r.get("brake_pct", 0.0)),
                 "bus_voltage_v": float(r.get("bus_voltage_v", 495.0)),
                 "soc_pct": float(r.get("soc_pct", 55.0)),
                 "dc_power_kw": float(r.get("dc_power_kw", 42.0)),
                 "_track": t_info,
-            })
+            }
+            if "lift_cue" in df.columns:  # simulated laps written by simulate.py
+                rec["lift_cue"] = int(r["lift_cue"])
+                rec["total_laps"] = int(r.get("total_laps", 22))
+            records.append(rec)
         if records:
             return records
 
@@ -310,6 +321,27 @@ def build_telemetry_stream(
             lap += 1
 
     return stream
+
+
+def follow_cue_speed(shown_kmh: float, data_kmh: float, mode: str, dt_s: float) -> float:
+    """
+    Speed shown to the driver, made to obey the cue:
+      COAST - only slows down, at the drag + rolling-resistance rate (same physics as test.py)
+      POWER - only speeds up, towards the simulated speed (and a little beyond it)
+      BRAKE - drops to the simulated speed at braking rate
+    """
+    if dt_s <= 0.0:
+        return shown_kmh
+    v = shown_kmh / 3.6
+    if mode == "COAST":
+        decel = (0.5 * 1.225 * 1.15 * v * v + 0.015 * 295.0 * 9.81) / 295.0  # m/s^2
+        return max(0.0, shown_kmh - decel * 3.6 * dt_s)
+    if mode == "POWER":
+        accel_kmh_s = 35.0 if data_kmh > shown_kmh else 3.0  # ~1 g catching up, gentle push otherwise
+        return min(max(shown_kmh, data_kmh + 15.0), shown_kmh + accel_kmh_s * dt_s)
+    # BRAKE (or anything else): move towards the simulated speed, ~1.5 g
+    step = 53.0 * dt_s
+    return shown_kmh + max(-step, min(step, data_kmh - shown_kmh))
 
 
 def lerp(a: float, b: float, t: float) -> float:
@@ -862,7 +894,9 @@ def draw_minimap(
     car_z: float,
     providing_power: bool,
     font: pygame.font.Font,
+    coast_m: Optional[set] = None,
 ) -> None:
+    """coast_m: track metres where the strategy cues COAST on this lap (drawn red)."""
     pygame.draw.rect(surface, (14, 18, 25), rect, border_radius=10)
     pygame.draw.rect(surface, (62, 82, 112), rect, width=2, border_radius=10)
 
@@ -892,6 +926,11 @@ def draw_minimap(
     pts = [to_px(float(x), float(z)) for x, z in zip(xs, zs)]
     if len(pts) > 1:
         pygame.draw.lines(surface, (95, 110, 135), True, pts, 4)
+    if coast_m:
+        dists = track_df["lap_distance_m"].values
+        for k in range(len(pts) - 1):
+            if int(round(dists[k])) in coast_m:
+                pygame.draw.line(surface, (255, 55, 65), pts[k], pts[k + 1], 5)
 
     if pts:
         pygame.draw.circle(surface, (240, 240, 240), pts[0], 4)
@@ -924,7 +963,7 @@ def draw_steering_wheel_and_dashboard(
     surface.blit(speed_txt, (dash_rect.x + 14, dash_rect.y + 10))
 
     sub_txt = font_sm.render(
-        f"LAP {int(telemetry['lap'])}/22 | S{int(track_info['sector'])} | {telemetry['lap_distance_m']:5.1f}m | PWR-ZONE {track_info['dist_to_next_brake_m']:4.1f}m",
+        f"LAP {int(telemetry['lap'])}/{int(telemetry.get('total_laps', 22))} | S{int(track_info['sector'])} | {telemetry['lap_distance_m']:5.1f}m | BRAKE IN {track_info['dist_to_next_brake_m']:4.1f}m",
         True,
         (165, 185, 210),
     )
@@ -993,9 +1032,79 @@ def draw_steering_wheel_and_dashboard(
     rotated = pygame.transform.rotozoom(wheel_surf, -steer_angle_deg, 1.0)
     surface.blit(rotated, rotated.get_rect(center=(cx, cy)))
 
-    banner_color = (35, 170, 255) if cues.mode_label == "POWER" else (255, 75, 75)
+    banner_color = {"POWER": (35, 170, 255), "BRAKE": (255, 190, 60)}.get(cues.mode_label, (255, 75, 75))
     mode_surf = font_md.render(f"MODE: {cues.mode_label}  ({steer_angle_deg:+.0f}°)", True, banner_color)
     surface.blit(mode_surf, mode_surf.get_rect(center=(cx, dash_rect.bottom + 24)))
+
+
+def draw_score_panel(
+    surface: pygame.Surface,
+    rect: pygame.Rect,
+    name: str,
+    ds_index: int,
+    ds_count: int,
+    d: Optional[Dict],
+    weighted: Optional[float],
+    coast_m_this_lap: int,
+    font_md: pygame.font.Font,
+    font_sm: pygame.font.Font,
+) -> None:
+    """The test.py score and stats for the dataset being replayed (from sim_laps/scores.json)."""
+    pygame.draw.rect(surface, (12, 16, 23), rect, border_radius=10)
+    pygame.draw.rect(surface, (62, 82, 112), rect, width=2, border_radius=10)
+    x, y = rect.x + 12, rect.y + 10
+    surface.blit(font_md.render(f"{name}  ({ds_index + 1}/{max(ds_count, 1)})", True, (230, 238, 250)), (x, y))
+    if not d:
+        surface.blit(font_sm.render("No score for this file - run simulate.py", True, (155, 172, 195)), (x, y + 30))
+        return
+    ok_col = (120, 235, 165) if d["passed"] else (255, 75, 75)
+    surface.blit(font_md.render(f"SCORE {d['score']:5.2f} / 85", True, ok_col), (x, y + 26))
+    surface.blit(font_sm.render("PASS" if d["passed"] else "FAIL", True, ok_col), (x + 220, y + 29))
+    dt = d["time_s"] - d["orig_time_s"]
+    lines = [
+        (f"Pace {d['pace_45']:5.2f}/45  Energy {d['energy_25']:5.2f}/25", (210, 225, 245)),
+        (f"Ergonomics {d['ergonomics_15']:5.2f}/15", (210, 225, 245)),
+        (f"Time    {d['orig_time_s']:7.1f} -> {d['time_s']:7.1f} s ({dt:+.1f})", (155, 172, 195)),
+        (f"End SoC {d['orig_soc_pct']:6.1f} -> {d['soc_pct']:6.1f} %", (155, 172, 195)),
+        (f"Min V {d['min_voltage_v']:.0f}  Chatter {d['chatter']}  Timing F1 {d['spatial_f1']:.2f}", (155, 172, 195)),
+        (f"Coast this lap: {coast_m_this_lap} m   All 5 weighted: "
+         f"{weighted:.2f}" if weighted is not None else f"Coast this lap: {coast_m_this_lap} m", (255, 140, 145)),
+    ]
+    if not d["passed"]:
+        lines.insert(0, (f"-> {d['failure']}", (255, 75, 75)))
+    for i, (txt, col) in enumerate(lines):
+        surface.blit(font_sm.render(txt, True, col), (x, y + 56 + i * 21))
+
+
+def draw_battery_warning(surface: pygame.Surface, soc_pct: float, volt_v: float, font: pygame.font.Font) -> None:
+    """Steady (non-flashing) warning when the pack is nearly empty or close to the 392 V cutoff."""
+    if volt_v < 397.0:
+        text, col = f"VOLTAGE {volt_v:.0f} V - NEAR 392 V CUTOFF", (255, 75, 75)
+    elif soc_pct < 5.0:
+        text, col = f"LOW BATTERY {soc_pct:.1f}% - SAVE ENERGY", (255, 190, 60)
+    else:
+        return
+    r = pygame.Rect(440, 16, 420, 40)
+    pygame.draw.rect(surface, (30, 14, 16), r, border_radius=10)
+    pygame.draw.rect(surface, col, r, width=3, border_radius=10)
+    s = font.render(text, True, col)
+    surface.blit(s, s.get_rect(center=r.center))
+
+
+def _sim_laps_out_of_date(scores_path: str, submission_path: str) -> bool:
+    """True if there are no simulated laps, or they were made with PARAMS other than the current ones."""
+    if not os.path.exists(scores_path):
+        return True
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("current_submission", submission_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(scores_path) as f:
+            saved = json.load(f).get("params", {})
+        return saved != mod.PARAMS
+    except Exception:
+        return False  # can't tell: play what is there
 
 
 def main() -> None:
@@ -1004,7 +1113,39 @@ def main() -> None:
     parser.add_argument("--telemetry", type=str, default=None, help="Path to telemetry CSV (optional)")
     parser.add_argument("--speed", type=float, default=0.25, help="Initial playback speed multiplier (default: 0.25)")
     parser.add_argument("--mute", action="store_true", help="Mute synthesized buzzer audio")
+    parser.add_argument("--lap", type=int, default=1, help="Lap to start playback from (default: 1)")
+    parser.add_argument("--sim-dir", type=str, default=None,
+                        help="Folder of simulated laps from simulate.py (default: sim_laps next to this file)")
+    parser.add_argument("--synthetic", action="store_true", help="Play the built-in synthetic stint instead")
     args = parser.parse_args()
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    if args.track is None and os.path.exists(os.path.join(here, "data", "track.csv")):
+        args.track = os.path.join(here, "data", "track.csv")
+
+    # Simulated datasets (with their scores) to replay. With no --telemetry this is the default:
+    # every dataset in sim_laps/, running simulate.py first if it has not been run yet.
+    scores: Dict = {}
+    datasets: List[Tuple[str, str]] = []  # (name, csv path)
+    if not args.synthetic:
+        sim_dir = args.sim_dir or (os.path.dirname(os.path.abspath(args.telemetry)) if args.telemetry
+                                   else os.path.join(here, "sim_laps"))
+        scores_path = os.path.join(sim_dir, "scores.json")
+        if args.telemetry is None and _sim_laps_out_of_date(scores_path, os.path.join(here, "team_submission.py")):
+            print("Simulated laps missing or made with different PARAMS - running simulate.py first ...")
+            import subprocess
+            subprocess.run([sys.executable, os.path.join(here, "simulate.py"), "--out-dir", sim_dir], check=True)
+        if os.path.exists(scores_path):
+            with open(scores_path) as f:
+                scores = json.load(f)
+            datasets = [(n, os.path.join(sim_dir, d["file"])) for n, d in scores.get("datasets", {}).items()]
+        if args.telemetry:
+            tel_name = os.path.splitext(os.path.basename(args.telemetry))[0]
+            if tel_name not in [n for n, _ in datasets]:
+                datasets = [(tel_name, args.telemetry)] + datasets
+    ds_index = 0
+    if args.telemetry:
+        ds_index = [n for n, _ in datasets].index(os.path.splitext(os.path.basename(args.telemetry))[0])
 
     pygame.init()
     screen = pygame.display.set_mode((1240, 740))
@@ -1016,16 +1157,40 @@ def main() -> None:
     font_sm = pygame.font.SysFont("consolas", 14)
 
     track_df = load_track_df(args.track)
-    stream = build_telemetry_stream(track_df, args.telemetry)
     audio = BuzzerAudioEngine()
 
-    idx = 0
+    loaded: Dict[int, Tuple[List[Dict[str, float]], Dict[int, int], Dict[int, set]]] = {}
+
+    def load_dataset(i: int):
+        """stream, first row of each lap, coast spots (track metres) on each lap."""
+        if i not in loaded:
+            screen.fill((12, 15, 22))
+            msg = f"Loading {datasets[i][0]} ..." if datasets else "Loading ..."
+            screen.blit(font_md.render(msg, True, (210, 225, 245)), (40, 40))
+            pygame.display.flip()
+            s = build_telemetry_stream(track_df, datasets[i][1] if datasets else None)
+            starts: Dict[int, int] = {}
+            coast: Dict[int, set] = {}
+            for j, fr in enumerate(s):
+                lp = int(fr["lap"])
+                starts.setdefault(lp, j)
+                if int(fr.get("lift_cue", 0)) == 1:
+                    coast.setdefault(lp, set()).add(int(round(float(fr["lap_distance_m"]))))
+            loaded[i] = (s, starts, coast)
+        return loaded[i]
+
+    stream, lap_starts, coast_spots = load_dataset(ds_index)
+    simulated = bool(stream) and "lift_cue" in stream[0]
+    total_laps = int(stream[0].get("total_laps", 22)) if stream else 22
+    idx = next((i for i, f in enumerate(stream) if int(f["lap"]) >= args.lap), 0)
     step_accum = 0.0
+    shown_speed: Optional[float] = None  # speed shown on screen, made to obey the cue
+    last_idx = idx
     paused = False
     playback_speed = max(0.015625, min(8.0, float(args.speed)))
     smooth_steer_deg = 0.0
     force_mode: Optional[str] = None
-    base_steps_per_sec = 3.0
+    base_steps_per_sec = 10.0 if simulated else 3.0  # simulated laps are 10 Hz: 1x = real time
     lap_length_m = 993.85
 
     while True:
@@ -1053,6 +1218,25 @@ def main() -> None:
                     force_mode = None if force_mode == "COAST" else "COAST"
                 elif event.key == pygame.K_c:
                     force_mode = None
+                elif datasets and (event.key == pygame.K_TAB or pygame.K_1 <= event.key <= pygame.K_9):
+                    # Switch dataset, staying on the same lap.
+                    new_i = ((ds_index + 1) % len(datasets) if event.key == pygame.K_TAB
+                             else event.key - pygame.K_1)
+                    if new_i < len(datasets) and new_i != ds_index:
+                        cur_lap = int(stream[idx]["lap"])
+                        ds_index = new_i
+                        stream, lap_starts, coast_spots = load_dataset(ds_index)
+                        total_laps = int(stream[0].get("total_laps", 22))
+                        idx = lap_starts.get(min(cur_lap, max(lap_starts)), 0)
+                        step_accum, shown_speed = 0.0, None
+                elif event.key in (pygame.K_LEFT, pygame.K_RIGHT) and lap_starts:
+                    # Jump to the start of the previous / next lap.
+                    cur_lap = int(stream[idx]["lap"])
+                    target = cur_lap + (1 if event.key == pygame.K_RIGHT else -1)
+                    if event.key == pygame.K_LEFT and idx - lap_starts.get(cur_lap, 0) > 30:
+                        target = cur_lap  # first press goes back to the start of this lap
+                    if target in lap_starts:
+                        idx, step_accum, shown_speed = lap_starts[target], 0.0, None
 
         if not paused and len(stream) > 0:
             step_accum += playback_speed * base_steps_per_sec * dt
@@ -1069,7 +1253,8 @@ def main() -> None:
 
         frame = dict(f0)
         frame["speed_kmh"] = lerp(float(f0["speed_kmh"]), float(f1["speed_kmh"]), alpha)
-        frame["lap_distance_m"] = lerp(float(f0["lap_distance_m"]), float(f1["lap_distance_m"]), alpha)
+        if float(f1["lap_distance_m"]) >= float(f0["lap_distance_m"]):  # don't sweep backwards at the lap line
+            frame["lap_distance_m"] = lerp(float(f0["lap_distance_m"]), float(f1["lap_distance_m"]), alpha)
 
         track_info = dict(t0)
         track_info["pos_x_m"] = lerp(float(t0["pos_x_m"]), float(t1["pos_x_m"]), alpha)
@@ -1077,7 +1262,21 @@ def main() -> None:
         track_info["curvature_inv_m"] = lerp(float(t0["curvature_inv_m"]), float(t1["curvature_inv_m"]), alpha)
 
         cues = evaluate_wheel_cues(frame, track_info, force_mode=force_mode)
-        if cues.mode_label == "POWER":
+        if simulated:
+            # Make the car on screen obey the cue.
+            if shown_speed is None or abs(idx - last_idx) > 50:  # start, or jumped (loop)
+                shown_speed = float(frame["speed_kmh"])
+            last_idx = idx
+            sim_dt = 0.0 if paused else playback_speed * dt  # simulated seconds this frame
+            shown_speed = follow_cue_speed(shown_speed, float(frame["speed_kmh"]), cues.mode_label, sim_dt)
+            frame["speed_kmh"] = shown_speed
+            if cues.mode_label == "POWER":
+                frame["throttle_pct"] = max(float(frame["throttle_pct"]), 65.0)
+                frame["dc_power_kw"] = max(float(frame["dc_power_kw"]), 25.0)
+            else:  # COAST or BRAKE: off the pedal, no traction power
+                frame["throttle_pct"] = 0.0
+                frame["dc_power_kw"] = 0.15 if cues.mode_label == "COAST" else 0.0
+        elif cues.mode_label == "POWER":
             frame["throttle_pct"] = max(float(frame["throttle_pct"]), 65.0)
             frame["dc_power_kw"] = max(float(frame["dc_power_kw"]), 25.0)
         else:
@@ -1136,21 +1335,31 @@ def main() -> None:
             car_z=track_info["pos_z_m"],
             providing_power=(cues.mode_label == "POWER"),
             font=font_sm,
+            coast_m=coast_spots.get(int(frame["lap"])) if simulated else None,
         )
+
+        if simulated:
+            name = datasets[ds_index][0] if datasets else "simulated laps"
+            draw_score_panel(screen, pygame.Rect(16, 16, 392, 196), name, ds_index, len(datasets),
+                             scores.get("datasets", {}).get(name), scores.get("weighted_score"),
+                             len(coast_spots.get(int(frame["lap"]), ())), font_md, font_sm)
+            draw_battery_warning(screen, float(frame["soc_pct"]), float(frame["bus_voltage_v"]), font_md)
 
         ctrl_rect = pygame.Rect(16, 578, 305, 146)
         pygame.draw.rect(surface=screen, color=(12, 16, 23), rect=ctrl_rect, border_radius=10)
         pygame.draw.rect(surface=screen, color=(62, 82, 112), rect=ctrl_rect, width=2, border_radius=10)
-        override_str = force_mode if force_mode else "AUTO"
+        override_str = force_mode if force_mode else ("STRATEGY" if simulated else "AUTO")
         controls_lines = [
             f"SPD:{playback_speed:.4g}x | {cues.mode_label} ({override_str})",
             f"FRM:{idx}/{len(stream)}  [SPACE] Pause",
-            "[[ / ]] Speed   [C] Auto",
+            "[[ / ]] Speed   [C] Strategy",
             "[P] POWER  [O] COAST",
         ]
+        if simulated:
+            controls_lines += ["[1-5]/[TAB] Dataset", "[<- / ->] Prev / next lap"]
         for i, line in enumerate(controls_lines):
             col = (210, 225, 245) if i == 0 else (155, 172, 195)
-            screen.blit(font_sm.render(line, True, col), (ctrl_rect.x + 10, ctrl_rect.y + 10 + i * 32))
+            screen.blit(font_sm.render(line, True, col), (ctrl_rect.x + 10, ctrl_rect.y + 8 + i * 22))
 
         pygame.display.flip()
 

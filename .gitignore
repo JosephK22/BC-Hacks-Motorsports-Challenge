@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+sim_laps/
+eval_plots/
+tune_log.txt
+optuna/
+STOP
+*.tmp
