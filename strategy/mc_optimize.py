@@ -12,6 +12,14 @@ What it does
 4. Writes the winner into a new strategy file (default team_submission_tuned.py)
    and best_params.json.
 
+--forever runs a continuous search instead, built to keep finding improvements:
+  - a shortlist of the best different candidates, each one a starting point for tweaks;
+  - a tweak size that adapts with the 1/5 success rule (Rechenberg);
+  - a restart with bigger tweaks after STALL_TRIES tries without a new best;
+  - no repeats, and racing: candidates that can no longer reach the shortlist stop being
+    scored early (the scenarios most likely to fail are run first).
+  Only fully scored candidates can become the best, so saved results are exact.
+
 Score used to rank settings ("proxy score")
 -------------------------------------------
 Same 85-point scoring as test.py on the 5 public datasets, PLUS three stress
@@ -59,6 +67,14 @@ _SCS = None  # scenarios, loaded once per worker process
 # for a hidden test that may be a little harsher than our stand-ins.
 STRESS_V_MARGIN = 2.0
 
+# Search tuning for --forever (see SearchRunner._session for how each one is used).
+POOL_SIZE = 8          # shortlist of the best different candidates; new tweaks start from these
+RANDOM_FRAC = 0.15     # share of brand-new random candidates once the shortlist is full
+RACE_SLACK = 3.0       # racing: assume an unrun scenario can score up to (best seen there + this)
+STALL_TRIES = 4000     # this many tries with no new best -> restart the shortlist with bigger tweaks
+BATCH_PER_WORKER = 6   # candidates per worker per batch (big enough that workers rarely sit idle)
+STEP_MIN, STEP_MAX = 0.6, 4.0   # limits of the adaptive tweak size (1.0 = the classic 1-3 changes)
+
 
 def _init_worker(data_dir):
     """Runs once in every worker process: ignore Ctrl+C (the parent handles it) and load the data."""
@@ -81,29 +97,63 @@ def _fresh_strategy(params):
     return mod
 
 
+def _score_one(params, sc):
+    """Score one set of settings on one scenario: (score, status)."""
+    mod = _fresh_strategy(params)  # fresh module = fresh state, like test.py
+    m = fastsim.simulate(sc, mod.step)
+    s, status = fastsim.score(sc, m)
+    if sc.name.startswith("stress") and status == "PASS" and m["min_v"] < fastsim.V_CUTOFF + STRESS_V_MARGIN:
+        s, status = 0.0, "VMargin"
+    return s, status
+
+
 def evaluate(params, scs=None):
     """Return (proxy_score, public_score, details) for one set of settings.
 
     scs: list of fastsim Scenario objects (default: this process's own, set by
     the worker initialiser).
     """
+    proxy, pub, details, _ = evaluate_raced(params, scs=scs)
+    return proxy, pub, details
+
+
+def evaluate_raced(params, order=None, threshold=None, caps=None, scs=None):
+    """Like evaluate(), but can stop early ("racing").
+
+    Scenarios run in `order` (names; the most likely to fail first). After each one, the best
+    proxy the candidate could still reach is worked out, assuming every scenario not yet run scores
+    caps[name] (the best score seen there so far plus a slack). If even that is below `threshold`,
+    the candidate cannot get into the shortlist, so the rest is skipped.
+    Returns (proxy, public, details, complete); for a stopped candidate proxy is that upper bound
+    and public is None. With threshold=None every scenario runs (same result as before).
+    """
     if scs is None:
         scs = _SCS
-    tot = wt = pub = pub_w = 0.0
-    details = {}
-    for sc in scs:
-        mod = _fresh_strategy(params)  # fresh module = fresh state, like test.py
-        m = fastsim.simulate(sc, mod.step)
-        s, status = fastsim.score(sc, m)
-        if sc.name.startswith("stress") and status == "PASS" and m["min_v"] < fastsim.V_CUTOFF + STRESS_V_MARGIN:
-            s, status = 0.0, "VMargin"
-        details[sc.name] = (round(s, 2), status)
-        tot += s * sc.weight
-        wt += sc.weight
-        if not sc.name.startswith("stress"):
-            pub += s * sc.weight
-            pub_w += sc.weight
-    return tot / wt, pub / pub_w, details
+    by_name = {sc.name: sc for sc in scs}
+    names = [n for n in (order or []) if n in by_name]
+    names += [sc.name for sc in scs if sc.name not in names]
+    total_w = sum(sc.weight for sc in scs)
+    caps = caps or {}
+    still_open = sum(caps.get(n, 85.0) * by_name[n].weight for n in names)
+    scores, details = {}, {}
+    acc = 0.0
+    for n in names:
+        sc = by_name[n]
+        s, status = _score_one(params, sc)
+        scores[n] = s
+        details[n] = (round(s, 2), status)
+        acc += s * sc.weight
+        still_open -= caps.get(n, 85.0) * sc.weight
+        if threshold is not None and len(scores) < len(names):
+            bound = (acc + still_open) / total_w
+            if bound < threshold:
+                return bound, None, details, False
+    # Full result, summed in the scenario-file order so it matches the old evaluate() exactly.
+    proxy = sum(scores[sc.name] * sc.weight for sc in scs) / total_w
+    pubs = [sc for sc in scs if not sc.name.startswith("stress")]
+    pub = sum(scores[sc.name] * sc.weight for sc in pubs) / sum(sc.weight for sc in pubs)
+    details = {sc.name: details[sc.name] for sc in scs}
+    return proxy, pub, details, True
 
 
 # ---------------------------------------------------------------- zone table
@@ -180,14 +230,18 @@ def random_settings(rng):
     }
 
 
-def mutate(st, rng):
-    """A copy of candidate st with 1-3 small random changes (used to refine the best one)."""
+def mutate(st, rng, strength=1.0):
+    """A copy of candidate st with a few random changes (used to refine good candidates).
+
+    strength scales the tweak: 1.0 = 1-3 changes with the normal step sizes; smaller = fewer,
+    finer changes; larger = more and bigger ones (the search adapts it as it goes)."""
+    g = max(0.05, float(strength))
     st = json.loads(json.dumps(st))
     st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
     st.setdefault("MIN_LEVEL", 0)
     st.setdefault("V_FLOOR", 0.0)
     st.setdefault("V_SOC_GAIN", 0.5)
-    for _ in range(rng.randint(1, 3)):
+    for _ in range(rng.randint(1, max(1, round(3 * g)))):
         key = rng.choice(["lifts", "lifts", "TARGET_SOC", "V_GUARD", "V_FILT_ALPHA", "RATE_LAPS",
                           "EFF_FRAC", "ESCALATE_LAPS", "LIFT_MIN_M", "MIN_LEVEL", "V_FLOOR", "V_SOC_GAIN"])
         if key == "lifts":
@@ -196,15 +250,15 @@ def mutate(st, rng):
             bigger = [L for L in L_GRID if L > l1] if l1 else []
             st["lifts"][z] = (l1, rng.choice([0] + bigger) if bigger else 0)
         elif key == "TARGET_SOC":
-            st[key] = round(min(20, max(3, st[key] + rng.gauss(0, 1.5))), 2)
+            st[key] = round(min(20, max(3, st[key] + rng.gauss(0, 1.5 * g))), 2)
         elif key == "V_GUARD":
-            st[key] = round(min(430, max(392, st[key] + rng.gauss(0, 3))), 1)
+            st[key] = round(min(430, max(392, st[key] + rng.gauss(0, 3 * g))), 1)
         elif key == "V_FILT_ALPHA":
-            st[key] = round(min(1, max(0.1, st[key] + rng.gauss(0, 0.15))), 2)
+            st[key] = round(min(1, max(0.1, st[key] + rng.gauss(0, 0.15 * g))), 2)
         elif key == "RATE_LAPS":
             st[key] = min(5, max(1, st[key] + rng.choice([-1, 1])))
         elif key == "EFF_FRAC":
-            st[key] = round(min(1, max(0.2, st[key] + rng.gauss(0, 0.1))), 2)
+            st[key] = round(min(1, max(0.2, st[key] + rng.gauss(0, 0.1 * g))), 2)
         elif key == "ESCALATE_LAPS":
             st[key] = min(15, max(0, st[key] + rng.choice([-2, -1, 1, 2])))
         elif key == "MIN_LEVEL":
@@ -214,11 +268,11 @@ def mutate(st, rng):
             if st[key] <= 0 or rng.random() < 0.15:
                 st[key] = 0.0 if st[key] > 0 else round(rng.uniform(392.0, 440.0), 1)
             else:
-                st[key] = round(min(445, max(392, st[key] + rng.gauss(0, 4))), 1)
+                st[key] = round(min(445, max(392, st[key] + rng.gauss(0, 4 * g))), 1)
         elif key == "V_SOC_GAIN":
-            st[key] = round(min(3, max(0.05, st[key] + rng.gauss(0, 0.25))), 2)
+            st[key] = round(min(3, max(0.05, st[key] + rng.gauss(0, 0.25 * g))), 2)
         else:
-            st[key] = round(min(15, max(10, st[key] + rng.gauss(0, 1))), 1)
+            st[key] = round(min(15, max(10, st[key] + rng.gauss(0, 1 * g))), 1)
     return st
 
 
@@ -245,6 +299,22 @@ def _eval_settings(st):
     p = to_params(st, _TABLE)
     proxy, pub, det = evaluate(p)
     return proxy, pub, det, st, p
+
+
+def _race_job(job):
+    """Worker job for --forever: (key, settings, order, threshold, caps) -> scored candidate.
+
+    The settings are turned into params here (as in _eval_settings) and scored with racing."""
+    key, st, order, threshold, caps = job
+    st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
+    p = to_params(st, _TABLE)
+    proxy, pub, det, complete = evaluate_raced(p, order, threshold, caps)
+    return key, proxy, pub, det, complete, st, p
+
+
+def _pkey(params):
+    """Identity of a candidate: different settings can give the exact same strategy."""
+    return json.dumps(params, sort_keys=True)
 
 
 def _init_all(data_dir, table):
@@ -387,6 +457,37 @@ def _read_log(path):
     except OSError:
         pass
     return n, _thin(hist)
+
+
+def _top_logged(path, k):
+    """The settings of the k highest-scoring different candidates in results_log.csv (best first).
+
+    Used to re-seed the shortlist when a search resumes. Their logged scores may come from older
+    scoring, so they are only starting points: each is scored again before it counts."""
+    rows = []
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            rd = csv.reader(f)
+            next(rd, None)
+            for row in rd:
+                try:
+                    rows.append((float(row[2]), row[6]))
+                except (ValueError, IndexError):
+                    continue
+    except OSError:
+        return []
+    out, seen = [], set()
+    for _, js in sorted(rows, key=lambda r: -r[0]):
+        if js in seen:
+            continue
+        seen.add(js)
+        try:
+            out.append(_norm_settings(json.loads(js)))
+        except (ValueError, KeyError, AttributeError):
+            continue
+        if len(out) >= k:
+            break
+    return out
 
 
 # ---------------------------------------------------------------- background runner
@@ -573,8 +674,33 @@ class SearchRunner:
             return
 
         # 3. search loop
+        # How it avoids getting stuck and wasting time:
+        # - Shortlist: the POOL_SIZE best different candidates so far. Each tweak starts from one of
+        #   them (the better of two picked at random), not only from the single best, so good
+        #   alternatives get explored too.
+        # - Adaptive tweak size (the 1/5 success rule): it grows when tweaks often beat the candidate
+        #   they came from and shrinks when they rarely do.
+        # - Restart: after STALL_TRIES tries with no new best, the shortlist is cut back to the best
+        #   alone and the tweaks are made much bigger, so the search looks further away.
+        # - No repeats: a strategy already scored this session is skipped.
+        # - Racing: the scenarios most likely to fail run first, and scoring stops as soon as a
+        #   candidate cannot reach the shortlist any more. Every candidate that could beat the best
+        #   is still scored in full, and only full scores are ever saved.
         pending = []  # log rows that could not be written yet (file locked, etc.)
         header_needed = not (os.path.exists(log_path) and os.path.getsize(log_path) > 0)
+        weight = {sc.name: sc.weight for sc in scs}
+        elite = []    # shortlist entries: {"key", "proxy", "st"}, best first
+        caps = {}     # scenario -> best score seen there on a fully scored candidate
+        runs, fails = {}, {}  # scenario -> times scored / times failed
+        if self._best is not None:
+            elite.append({"key": hash(_pkey(self._best["params"])), "proxy": self._best["proxy"],
+                          "st": self._best_settings})
+            for n, v in self._best["details"].items():
+                caps[n] = v[0]
+        seen = {e["key"] for e in elite}
+        seeds = _top_logged(log_path, POOL_SIZE * 2)  # earlier good candidates, scored again first
+        step = 1.0
+        since_best = n_raced = n_dupes = n_restarts = 0
         pool = ctx.Pool(self.workers, initializer=_init_all, initargs=(self.data_dir, table))
         try:
             with self._lock:
@@ -583,23 +709,74 @@ class SearchRunner:
             self._say("Searching...")
             last_note = time.time()
             while not self._stop.is_set():
-                # One batch: ~30% brand-new random candidates, the rest tweaks of the best so far.
-                with self._lock:
-                    bs = self._best_settings
-                cands = [random_settings(rng) if (bs is None or rng.random() < 0.3) else mutate(bs, rng)
-                         for _ in range(self.workers * 2)]
-                results = list(pool.imap_unordered(_eval_settings, cands))
+                # Racing settings for this batch (only once the shortlist is full).
+                full = len(elite) >= POOL_SIZE
+                threshold = elite[-1]["proxy"] if full else None
+                race_caps = {n: min(85.0, caps.get(n, 85.0) + RACE_SLACK) for n in weight} if full else None
+                order = sorted(weight, key=lambda n: (-weight[n] * (fails.get(n, 0) + 1) / (runs.get(n, 0) + 2),
+                                                      not n.startswith("stress")))
 
-                # Count every result, queue it for the log, and save it at once if it is a new best.
-                for proxy, pub, det, st, params in results:
+                # One batch of new, not-yet-seen candidates.
+                jobs, parent_of = [], {}
+                attempts = self.workers * BATCH_PER_WORKER * 20
+                while len(jobs) < self.workers * BATCH_PER_WORKER and attempts > 0:
+                    attempts -= 1
+                    parent = None
+                    if seeds:
+                        st = seeds.pop(0)
+                    elif not elite or rng.random() < (RANDOM_FRAC if full else 0.5):
+                        st = random_settings(rng)
+                    else:
+                        a, b = rng.choice(elite), rng.choice(elite)
+                        parent = a if a["proxy"] >= b["proxy"] else b
+                        st = mutate(parent["st"], rng, step)
+                    key = hash(_pkey(to_params(st, table)))
+                    if key in seen:
+                        n_dupes += 1
+                        continue
+                    seen.add(key)
+                    parent_of[key] = parent["proxy"] if parent else None
+                    jobs.append((key, st, order, threshold, race_caps))
+                if len(seen) > 2_000_000:
+                    seen = {e["key"] for e in elite}
+                if not jobs:
+                    step = min(STEP_MAX, step * 1.5)  # everything nearby already tried: look further
+                    continue
+                results = list(pool.imap_unordered(_race_job, jobs))
+
+                # Count every result, queue it for the log, update the shortlist, save a new best at once.
+                n_tweaks = n_better = 0
+                for key, proxy, pub, det, complete, st, params in results:
                     with self._lock:
                         self._tries += 1
                         self._tries_total += 1
                         tt = self._tries_total
                         cur = self._best["proxy"] if self._best else self._baseline["proxy"]
-                    fails = _failing(det)
+                    since_best += 1
+                    for n, (_, status) in det.items():
+                        runs[n] = runs.get(n, 0) + 1
+                        if status != "PASS":
+                            fails[n] = fails.get(n, 0) + 1
+                    if parent_of.get(key) is not None:
+                        n_tweaks += 1
+                        n_better += int(complete and proxy > parent_of[key])
+                    failing = _failing(det)
+                    if not complete:
+                        n_raced += 1
+                        pending.append([_now_iso(), tt, "", "", 0, ";".join(failing + ["stopped_early"]),
+                                        json.dumps(st, sort_keys=True)])
+                        continue
+                    for n, (s, _) in det.items():
+                        caps[n] = max(caps.get(n, 0.0), s)
                     pending.append([_now_iso(), tt, round(proxy, 4), round(pub, 4),
-                                    int(not fails), ";".join(fails), json.dumps(st, sort_keys=True)])
+                                    int(not failing), ";".join(failing), json.dumps(st, sort_keys=True)])
+                    # Shortlist: one entry per score - an exactly equal score is (almost surely) the same
+                    # strategy with a setting that has no effect, and copies would crowd out variety.
+                    fits = len(elite) < POOL_SIZE or proxy > elite[-1]["proxy"]
+                    if fits and all(abs(proxy - e["proxy"]) > 1e-6 for e in elite):
+                        elite.append({"key": key, "proxy": proxy, "st": st})
+                        elite.sort(key=lambda e: -e["proxy"])
+                        del elite[POOL_SIZE:]
                     if proxy > cur:
                         best = {"proxy": proxy, "public": pub, "details": _details_json(det),
                                 "params": params, "found_at": _now_iso(), "tries_total_at": tt}
@@ -610,6 +787,22 @@ class SearchRunner:
                             _thin(self._history)
                         self._save_best(best, st, best_path, out_path)
                         self._say(f"New best: proxy {proxy:.2f}, public {pub:.2f} (try {tt})")
+                        since_best = 0
+
+                # 1/5 success rule: bigger tweaks while they often help, smaller when they rarely do.
+                if n_tweaks:
+                    step *= 1.5 ** ((n_better / n_tweaks - 0.2) / 0.8)
+                    step = min(STEP_MAX, max(STEP_MIN, step))
+
+                # Restart when stuck: keep only the best in the shortlist and look further away.
+                if since_best >= STALL_TRIES and self._best is not None:
+                    n_restarts += 1
+                    since_best = 0
+                    elite = elite[:1]
+                    step = STEP_MAX / 2
+                    self._say(f"No new best in {STALL_TRIES} tries: restart {n_restarts} "
+                              "(shortlist cut back to the best, bigger tweaks).")
+
                 # Append the batch to results_log.csv (kept in memory and retried if the file is locked).
                 try:
                     with open(log_path, "a", newline="", encoding="utf-8") as f:
@@ -628,8 +821,12 @@ class SearchRunner:
                 if time.time() - last_note > 30:
                     last_note = time.time()
                     st_ = self.status()
+                    done = max(1, st_["tries"])
                     self._say(f"{st_['tries']} tries this session, {st_['rate_per_min']:.0f}/min, "
-                              f"best proxy {(st_['best'] or st_['baseline'])['proxy']:.2f}")
+                              f"best proxy {(st_['best'] or st_['baseline'])['proxy']:.2f} | "
+                              f"stopped early {100 * n_raced / done:.0f}%, repeats skipped {n_dupes}, "
+                              f"tweak size {step:.2f}"
+                              + (f", shortlist {elite[-1]['proxy']:.2f}-{elite[0]['proxy']:.2f}" if elite else ""))
         finally:
             pool.close()
             pool.join()
