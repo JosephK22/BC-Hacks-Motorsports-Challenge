@@ -54,24 +54,14 @@ Rules: call `cue()` **once per row, in order** (the strategy remembers the previ
 `reset()` when you restart from the first row. A missing or blank column never crashes it; it just
 uses a sensible default.
 
-### streamer.py (ESP32)
+### ESP32 wheel and the demo (`../main.py`)
 
-Put the strategy folder on the import path and send the cue with every row:
-
-```python
-import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategy"))
-from strategy_bridge import LiveStrategy
-live = LiveStrategy()
-
-...
-for index, row in df.iterrows():
-    cue = live.cue(row.to_dict())
-    payload = f"{int(row['lap'])},{row['lap_distance_m']},{row['cum_energy_kwh']},{row['soc_pct']},{cue}\n"
-```
-
-The firmware must accept the extra 5th field (or you can send only `f"{cue}\n"`) - agree the format
-with whoever owns the ESP32 code.
+Already wired up: `python main.py` (repo root) runs `visuals12.py` with the strategy's cue and sends
+every new row plus the wheel state to the ESP32 over serial, so the screen and the wheel always
+match. Line format (115200 baud):
+`lap,lap_distance_m,cum_energy_kwh,soc_pct,blue_led,red_led,buzzer_on,buzzer_freq_hz`
+(the first four fields are what `streamer.py` sends). The reference sketch that reads it is
+`../firmware/wheel_receiver/wheel_receiver.ino`.
 
 ### visuals12.py (steering-wheel simulator)
 
