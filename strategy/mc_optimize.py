@@ -54,6 +54,11 @@ L_GRID = [20, 30, 45, 60, 85]
 
 _SCS = None  # scenarios, loaded once per worker process
 
+# Safety margin for the stress (hidden-test stand-in) scenarios: a run whose lowest voltage comes
+# within this many volts of the 392 V cutoff counts as a fail there, so the winner keeps a buffer
+# for a hidden test that may be a little harsher than our stand-ins.
+STRESS_V_MARGIN = 2.0
+
 
 def _init_worker(data_dir):
     """Runs once in every worker process: ignore Ctrl+C (the parent handles it) and load the data."""
@@ -88,7 +93,10 @@ def evaluate(params, scs=None):
     details = {}
     for sc in scs:
         mod = _fresh_strategy(params)  # fresh module = fresh state, like test.py
-        s, status = fastsim.score(sc, fastsim.simulate(sc, mod.step))
+        m = fastsim.simulate(sc, mod.step)
+        s, status = fastsim.score(sc, m)
+        if sc.name.startswith("stress") and status == "PASS" and m["min_v"] < fastsim.V_CUTOFF + STRESS_V_MARGIN:
+            s, status = 0.0, "VMargin"
         details[sc.name] = (round(s, 2), status)
         tot += s * sc.weight
         wt += sc.weight
@@ -160,13 +168,15 @@ def random_settings(rng):
     return {
         "lifts": lifts,
         "TARGET_SOC": round(rng.uniform(4.0, 16.0), 2),
-        "V_GUARD": round(rng.uniform(392.0, 412.0), 1),
+        "V_GUARD": round(rng.uniform(392.0, 430.0), 1),
         "V_FILT_ALPHA": round(rng.uniform(0.2, 1.0), 2),
         "RATE_LAPS": rng.randint(1, 4),
         "EFF_FRAC": round(rng.uniform(0.3, 1.0), 2),
         "ESCALATE_LAPS": rng.randint(0, 12),
         "LIFT_MIN_M": round(rng.uniform(10.0, 14.0), 1),
         "MIN_LEVEL": rng.choice([0, 0, 0, 1, 2, 3, 4]),
+        "V_FLOOR": rng.choice([0.0, round(rng.uniform(392.0, 440.0), 1)]),
+        "V_SOC_GAIN": round(rng.uniform(0.1, 2.0), 2),
     }
 
 
@@ -175,9 +185,11 @@ def mutate(st, rng):
     st = json.loads(json.dumps(st))
     st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
     st.setdefault("MIN_LEVEL", 0)
+    st.setdefault("V_FLOOR", 0.0)
+    st.setdefault("V_SOC_GAIN", 0.5)
     for _ in range(rng.randint(1, 3)):
-        key = rng.choice(["lifts", "lifts", "TARGET_SOC", "V_GUARD", "V_FILT_ALPHA",
-                          "RATE_LAPS", "EFF_FRAC", "ESCALATE_LAPS", "LIFT_MIN_M", "MIN_LEVEL"])
+        key = rng.choice(["lifts", "lifts", "TARGET_SOC", "V_GUARD", "V_FILT_ALPHA", "RATE_LAPS",
+                          "EFF_FRAC", "ESCALATE_LAPS", "LIFT_MIN_M", "MIN_LEVEL", "V_FLOOR", "V_SOC_GAIN"])
         if key == "lifts":
             z = rng.choice(ZONES)
             l1 = rng.choice([0] + L_GRID)
@@ -186,7 +198,7 @@ def mutate(st, rng):
         elif key == "TARGET_SOC":
             st[key] = round(min(20, max(3, st[key] + rng.gauss(0, 1.5))), 2)
         elif key == "V_GUARD":
-            st[key] = round(min(415, max(392, st[key] + rng.gauss(0, 3))), 1)
+            st[key] = round(min(430, max(392, st[key] + rng.gauss(0, 3))), 1)
         elif key == "V_FILT_ALPHA":
             st[key] = round(min(1, max(0.1, st[key] + rng.gauss(0, 0.15))), 2)
         elif key == "RATE_LAPS":
@@ -197,6 +209,14 @@ def mutate(st, rng):
             st[key] = min(15, max(0, st[key] + rng.choice([-2, -1, 1, 2])))
         elif key == "MIN_LEVEL":
             st[key] = min(4, max(0, st[key] + rng.choice([-1, 1])))
+        elif key == "V_FLOOR":
+            # Switch the voltage budget on/off, or nudge its floor.
+            if st[key] <= 0 or rng.random() < 0.15:
+                st[key] = 0.0 if st[key] > 0 else round(rng.uniform(392.0, 440.0), 1)
+            else:
+                st[key] = round(min(445, max(392, st[key] + rng.gauss(0, 4))), 1)
+        elif key == "V_SOC_GAIN":
+            st[key] = round(min(3, max(0.05, st[key] + rng.gauss(0, 0.25))), 2)
         else:
             st[key] = round(min(15, max(10, st[key] + rng.gauss(0, 1))), 1)
     return st
@@ -211,6 +231,7 @@ def to_params(st, table):
         "EFFICIENT_LEVEL": max(1, round(st["EFF_FRAC"] * len(plan))) if plan else 0,
         "ESCALATE_LAPS": st["ESCALATE_LAPS"], "LIFT_MIN_M": st["LIFT_MIN_M"],
         "MIN_LEVEL": min(st.get("MIN_LEVEL", 0), len(plan)),
+        "V_FLOOR": st.get("V_FLOOR", 0.0), "V_SOC_GAIN": st.get("V_SOC_GAIN", 0.5),
         "ZONE_PLAN": plan,
     }
 
@@ -250,6 +271,8 @@ def write_strategy(params, out_path):
         f"EFFICIENT_LEVEL = {params['EFFICIENT_LEVEL']}  # normally only use the first N ZONE_PLAN entries\n"
         f"ESCALATE_LAPS = {params['ESCALATE_LAPS']}  # allow the rest of ZONE_PLAN only in the last N laps\n"
         f"MIN_LEVEL = {params.get('MIN_LEVEL', 0)}  # always use at least the first N ZONE_PLAN entries\n"
+        f"V_FLOOR = {params.get('V_FLOOR', 0.0)}  # voltage budget: keep projected end-of-stint sag above this (V); 0 = off\n"
+        f"V_SOC_GAIN = {params.get('V_SOC_GAIN', 0.5)}  # voltage budget: extra SoC (%) saved per volt short\n"
         "# (braking-zone start [m], lift distance [m], SoC saved per lap [%]), most efficient first\n"
         f"ZONE_PLAN = [\n{plan_txt},\n]\n"
         "# --- PARAMS END ---"
@@ -294,6 +317,8 @@ def _norm_settings(st):
     st = json.loads(json.dumps(st))
     st["lifts"] = {int(k): tuple(v) for k, v in st["lifts"].items()}
     st.setdefault("MIN_LEVEL", 0)
+    st.setdefault("V_FLOOR", 0.0)
+    st.setdefault("V_SOC_GAIN", 0.5)
     return st
 
 
@@ -366,7 +391,7 @@ def _read_log(path):
 
 # ---------------------------------------------------------------- background runner
 class SearchRunner:
-    """Continuous Monte Carlo search in a background thread (used by app.py and --forever).
+    """Continuous Monte Carlo search in a background thread (used by --forever).
 
     start() / stop() control it and status() returns a JSON-safe progress snapshot.
     The best result is saved to best_params.json + team_submission_tuned.py as soon as
@@ -469,7 +494,7 @@ class SearchRunner:
         """Thread body: run one session and report any crash to the app instead of dying silently."""
         try:
             self._session()
-        except BaseException as e:  # noqa: BLE001 - report anything to the UI
+        except BaseException as e:  # noqa: BLE001 - report anything to the console
             with self._lock:
                 self._error = f"{type(e).__name__}: {e}"
                 self._phase = "error"
@@ -621,100 +646,6 @@ class SearchRunner:
             self._say(f"Could not save best files ({e}).")
 
 
-# ---------------------------------------------------------------- lap view / score check
-_SC_CACHE = {}          # (data_dir, file_name) -> (Scenario, no-cue trace stats)
-_SC_LOCK = threading.Lock()
-
-
-def _strategy_params(strategy, state_dir=None):
-    """Params dict for "best" (from best_params.json) or {} for "current"."""
-    if strategy == "best":
-        path = os.path.join(os.path.abspath(state_dir) if state_dir else HERE, "best_params.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                p = json.load(f).get("params")
-            if p:
-                return p
-        except (OSError, ValueError):
-            pass
-    elif strategy != "current":
-        raise ValueError("strategy must be 'best' or 'current'")
-    return {}
-
-
-def _lap_scenario(data_dir, file_name):
-    """Load one race file as a Scenario plus its no-cue trace (cached; only plain .csv names)."""
-    data_dir = _resolve_dir(data_dir)
-    if os.path.basename(file_name) != file_name or not file_name.lower().endswith(".csv"):
-        raise ValueError(f"bad file name: {file_name!r}")
-    key = (data_dir, file_name)
-    with _SC_LOCK:
-        if key not in _SC_CACHE:
-            path = os.path.join(data_dir, file_name)
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"{file_name} not found in {data_dir}")
-            ir = next((p[2] for p in fastsim.PUBLIC_DATASETS if p[1] == file_name), 1.0)
-            tctx = fastsim.load_track_ctx(data_dir)
-            sc = fastsim.Scenario(file_name, fastsim.load_clean_csv(path), tctx, ir, 1.0)
-            orig = fastsim.simulate(sc, lambda a, b: {"lift_cue": 0}, trace=True)
-            _SC_CACHE[key] = (sc, orig["trace"])
-        return _SC_CACHE[key]
-
-
-def _pick_auto_lap(tr, track_len):
-    """The full lap on which the strategy lifts the most (most lift-cue rows)."""
-    per = {}
-    for l, c, d in zip(tr["lap"], tr["cue"], tr["lap_dist"]):
-        e = per.setdefault(l, [0, 0, 1e300, -1e300])
-        e[0] += 1 if c else 0
-        e[1] += 1
-        e[2] = min(e[2], d)
-        e[3] = max(e[3], d)
-    full = {l: e for l, e in per.items() if e[3] - e[2] >= 0.9 * track_len}
-    pool = full or per
-    # most lift rows; ties (e.g. no lifts at all) -> the lap nearest lap 10
-    return int(min(pool, key=lambda l: (-pool[l][0], abs(l - 10), l)))
-
-
-def lap_view(data_dir, file_name, lap, strategy="best", state_dir=None):
-    """One lap of a race file, with and without the strategy (speed, SoC, time, cue) for the app."""
-    # Run the whole race with the strategy, then pick the lap to show.
-    sc, otr = _lap_scenario(data_dir, file_name)
-    mod = _fresh_strategy(_strategy_params(strategy, state_dir))
-    m = fastsim.simulate(sc, mod.step, trace=True)
-    tr = m["trace"]
-    if lap == "auto":
-        track_len = max(v for v in sc.lap_dist if v == v)
-        lap = _pick_auto_lap(tr, track_len)
-    lap = int(lap)
-    if lap < 1 or lap > sc.logged_laps:
-        raise ValueError(f"lap must be 1..{sc.logged_laps}")
-    # Keep only that lap's samples and return them next to the no-cue run.
-    idx = [i for i, l in enumerate(tr["lap"]) if l == lap]
-    pick = lambda arr: [round(arr[i], 3) for i in idx]  # noqa: E731
-    s, status = fastsim.score(sc, m)
-    return {
-        "file": file_name, "lap": lap, "ir_scale": sc.ir_scale,
-        "lap_dist": pick(tr["lap_dist"]),
-        "orig_speed": pick(otr["speed_kmh"]),
-        "ref_speed": pick(tr["ref_speed_kmh"]),
-        "mod_speed": pick(tr["speed_kmh"]),
-        "cue": [int(tr["cue"][i]) for i in idx],
-        "orig_soc": pick(otr["soc"]),
-        "mod_soc": pick(tr["soc"]),
-        "orig_time": pick(otr["time_s"]),
-        "mod_time": pick(tr["time_s"]),
-        "score": [round(s, 2), status],
-    }
-
-
-def check_scores(data_dir, strategy="best", state_dir=None):
-    """Score the saved best ("best") or the untuned file ("current") on every scenario."""
-    scs = _main_scs(_resolve_dir(data_dir))
-    proxy, pub, det = evaluate(_strategy_params(strategy, state_dir), scs)
-    return {"proxy": proxy, "public": pub, "details": _details_json(det)}
-
-
 # ---------------------------------------------------------------- CLI
 def main():
     """Command-line search: random search + refine, then write the winner if it beats the saved one."""
@@ -784,10 +715,14 @@ def main():
             old = json.load(f)
     except (OSError, ValueError):
         old = None
-    if old and old.get("proxy", -1) >= proxy:
-        print(f"\nbest_params.json already holds a better result (proxy {old['proxy']:.2f}); "
-              "left untouched.")
-        return
+    if old and old.get("params") is not None:
+        # Re-score the saved best under the CURRENT scenarios: its stored proxy may come from an
+        # older scoring (e.g. before new stress tests were added) and would no longer compare fairly.
+        old_proxy, _, _ = evaluate(old["params"], _main_scs(a.data_dir))
+        if old_proxy >= proxy:
+            print(f"\nbest_params.json already holds a better result (proxy {old_proxy:.2f} "
+                  "re-scored now); left untouched.")
+            return
     out = a.out if os.path.isabs(a.out) else os.path.join(HERE, a.out)
     write_strategy(params, out)
     _atomic_write(bp_path, json.dumps(

@@ -11,6 +11,9 @@ How it works
    corners first) to finish the stint at TARGET_SOC.
 3. VOLTAGE GUARD: the pack voltage sags under high power when the battery is
    low. If it gets close to the 392 V cutoff, cue a lift immediately.
+   VOLTAGE BUDGET: the deepest sag of each lap is tracked; if its trend says the
+   finish would sag below V_FLOOR (e.g. out of tight corners, where cues are not
+   allowed), extra lifts are planned on the straights to keep more charge.
 4. NO FLICKER: once a lift starts before a corner it is held until the brakes
    come on; noisy voltage is smoothed.
 
@@ -32,6 +35,8 @@ RATE_LAPS = 3           # laps used to estimate consumption rate
 EFFICIENT_LEVEL = 9     # normally only use the first N entries of ZONE_PLAN
 ESCALATE_LAPS = 6       # allow the rest of ZONE_PLAN only in the last N laps
 MIN_LEVEL = 0           # always use at least the first N ZONE_PLAN entries (0 = none)
+V_FLOOR = 0.0           # voltage budget: keep the projected end-of-stint sag above this (V); 0 = off
+V_SOC_GAIN = 0.5        # voltage budget: extra SoC (%) to save per volt the projection falls short
 # (braking-zone start on the lap [m], lift distance before it [m],
 #  approx. SoC saved per lap [%] by adding this entry), most efficient first
 ZONE_PLAN = [
@@ -46,9 +51,10 @@ ZONE_PLAN = [
 BRAKE_STARTS = [28, 96, 132, 235, 270, 348, 425, 484, 559, 677, 698, 772, 849, 858, 925]
 
 # State kept between calls: starting SoC, how many ZONE_PLAN entries are active ("level"),
-# SoC at the start of each lap, whether a lift is being held, and the smoothed voltage.
+# SoC at the start of each lap, whether a lift is being held, the smoothed voltage, and the
+# lowest smoothed voltage of each lap (lap_vmin) / of the lap in progress (vmin_now).
 _s = {"soc0": None, "level": 0, "last_lap": None, "lap_soc": {}, "latched": False,
-      "v_filt": None, "first_lap": None}
+      "v_filt": None, "first_lap": None, "lap_vmin": {}, "vmin_now": None}
 
 
 def _next_zone(lap_dist):
@@ -89,9 +95,20 @@ def _replan(tel):
     unmanaged = measured + sum(p for _, _, p in ZONE_PLAN[: s["level"]])
     need_per_lap = (TARGET_SOC - (soc - unmanaged * laps_left)) / laps_left
 
+    # Voltage budget: project the per-lap sag floor to the finish; if it would end below V_FLOOR,
+    # save extra SoC (a fuller pack sags less) and allow the whole ZONE_PLAN.
+    danger = False
+    hist = [s["lap_vmin"][l] for l in sorted(s["lap_vmin"])][-(RATE_LAPS + 1):]
+    if V_FLOOR > 0 and len(hist) >= 2:
+        drop_per_lap = max(0.0, (hist[0] - hist[-1]) / (len(hist) - 1))
+        projected = hist[-1] - drop_per_lap * laps_left
+        if projected < V_FLOOR:
+            need_per_lap += V_SOC_GAIN * (V_FLOOR - projected) / laps_left
+            danger = True
+
     # Turn on ZONE_PLAN entries (most efficient first) until the saving is enough; the less
-    # efficient entries are only allowed in the last ESCALATE_LAPS laps.
-    cap = len(ZONE_PLAN) if laps_left <= ESCALATE_LAPS else min(EFFICIENT_LEVEL, len(ZONE_PLAN))
+    # efficient entries are only allowed in the last ESCALATE_LAPS laps (or when voltage is in danger).
+    cap = len(ZONE_PLAN) if (laps_left <= ESCALATE_LAPS or danger) else min(EFFICIENT_LEVEL, len(ZONE_PLAN))
     level, saved = 0, 0.0
     while saved < need_per_lap and level < cap:
         saved += ZONE_PLAN[level][2]
@@ -108,12 +125,18 @@ def step(telemetry, track):
         s["soc0"] = tel["soc_pct"]
         s["first_lap"] = tel["lap"]
     if tel["lap"] != s["last_lap"]:
+        # Close the finished lap's sag record, then re-plan.
+        if s["last_lap"] is not None and s["vmin_now"] is not None:
+            s["lap_vmin"][s["last_lap"]] = s["vmin_now"]
+        s["vmin_now"] = None
         s["last_lap"] = tel["lap"]
         _replan(tel)
 
-    # Smooth the pack voltage so sensor noise does not trigger the guard.
+    # Smooth the pack voltage so sensor noise does not trigger the guard; track this lap's lowest value.
     v = tel["bus_voltage_v"]
     s["v_filt"] = v if s["v_filt"] is None else (1 - V_FILT_ALPHA) * s["v_filt"] + V_FILT_ALPHA * v
+    if s["vmin_now"] is None or s["v_filt"] < s["vmin_now"]:
+        s["vmin_now"] = s["v_filt"]
 
     d = track["dist_to_next_brake_m"]
     braking = tel["brake_pct"] > 0 or track["braking_zone"] == 1

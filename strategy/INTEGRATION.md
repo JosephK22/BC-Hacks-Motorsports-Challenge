@@ -9,11 +9,12 @@ itself, so it works wherever the repo is cloned.
 | `team_submission.py` | The strategy. `step(telemetry, track)` returns `{"lift_cue": 0 or 1}`. |
 | `team_submission_tuned.py` | The same strategy with the best settings the optimizer found. **This is the file we submit.** Created by the optimizer. |
 | `best_params.json` | The best settings found so far (the optimizer resumes from it). |
-| `mc_optimize.py` | Monte Carlo optimizer (command line). |
-| `app.py`, `ui/` | Local web app: raw data, track map, run the optimizer, see the best strategy (and how to submit it). |
+| `mc_optimize.py` | Monte Carlo optimizer (terminal only). `--forever` searches until Ctrl+C and resumes from `best_params.json`. |
+| `run_optimizer.bat` | Windows double-click launcher for `mc_optimize.py --forever`. |
 | `fastsim.py` | Fast copy of the organizers' simulator and scoring (`python fastsim.py` prints the score). |
-| `official_test.py` | The organizers' `test.py`, renamed so it does not clash with the repo's `test.py`. Needs pandas/numpy. |
+| `official_test.py` | The organizers' `test.py` (renamed). Needs pandas/numpy. |
 | `strategy_bridge.py` | `LiveStrategy`: lets the streamer and the visuals call the strategy. |
+| `run_visuals.py` | Runs the wheel visualiser (`../visuals12.py`) with its POWER / COAST cue taken from the tuned strategy. Needs pygame. |
 | `hid_data/` | Three single-lap test files (nominal, low-SoC sag, noisy) for demos. |
 
 The data (`track.csv`, `BC_Hacks_*.csv`) stays in the repo root, one folder up.
@@ -21,8 +22,8 @@ The data (`track.csv`, `BC_Hacks_*.csv`) stays in the repo root, one folder up.
 ## Run things (from this folder)
 
 ```
-python app.py                      # web app at http://127.0.0.1:8765  (or double-click run_app.bat on Windows)
-python mc_optimize.py --samples 200 --refine 150    # optimizer without the web page
+python mc_optimize.py --forever                     # search until Ctrl+C (or double-click run_optimizer.bat)
+python mc_optimize.py --samples 200 --refine 150    # one fixed-size search, then stop
 python fastsim.py --strategy team_submission_tuned.py     # score a strategy file
 python official_test.py --strategy team_submission_tuned.py --data-dir ..    # organizers' scorer (needs pandas)
 ```
@@ -72,35 +73,17 @@ for index, row in df.iterrows():
 The firmware must accept the extra 5th field (or you can send only `f"{cue}\n"`) - agree the format
 with whoever owns the ESP32 code.
 
-### visuals.py (steering-wheel simulator)
+### visuals12.py (steering-wheel simulator)
 
-`visuals.py` currently decides the lift light with its own hard-coded rule. Replace that with the
-strategy's cue. Easiest: work out the cue for every row once, when the stream is built, then look
-it up with the same index that picks the frame:
-
-```python
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategy"))
-from strategy_bridge import LiveStrategy
-
-live = LiveStrategy()
-stream = build_telemetry_stream(track_df, args.telemetry)
-cues_by_row = [live.cue(dict(r)) for r in stream]        # once per row, in order
-
-...
-cues = evaluate_wheel_cues(frame, track_info,
-                           manual_lift_override=bool(cues_by_row[idx]) if manual_lift is None else manual_lift,
-                           ...)
-```
-
-(Computing them up front also means the result does not depend on the frame rate; note the main loop
-advances at least one row per frame, i.e. faster than the real 10 Hz data. Keep the `[L]` key
-working as the manual override.) If you instead call `live.cue(row)` live inside the loop, call it
-exactly once per row, in order at 10 Hz, and call `live.reset()` whenever `idx` wraps or restarts.
+Already wired up: `python run_visuals.py` runs `visuals12.py` with the strategy's cue, without
+changing the visualiser file. It works out the cue for every row once, in order, before playback (so
+the result does not depend on the frame rate), and in AUTO mode the wheel shows COAST when the cue is
+1. `[P]` / `[O]` force POWER / COAST and `[C]` hands control back to the strategy.
 
 ## Rules to remember
 
 - The judges require the live demo to run the **same `step()` as the submitted file**. Do not write
-  a separate lift rule in `visuals.py` or the firmware - always take the cue from `LiveStrategy`.
+  a separate lift rule in the visualiser or the firmware - always take the cue from `LiveStrategy`.
 - If you re-tune, resubmit `team_submission_tuned.py` and restart the demo so both use the new file.
 - The strategy never cues while braking or inside a braking zone (checked on every dataset).
 - Playback that starts mid-stint (the single-lap HID files, e.g. lap 21) works: the strategy

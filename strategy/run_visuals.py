@@ -1,11 +1,10 @@
 """
-run_visuals.py - run a teammate's wheel visualiser (default visuals12.py) with the POWER / COAST
+run_visuals.py - run the wheel visualiser (visuals12.py) with the POWER / COAST
 cue taken from the submitted strategy (team_submission_tuned.py), so the demo shows exactly the
 cues the judges score. The visualiser file itself is not changed.
 
     python run_visuals.py                                            # visuals12.py, unmanaged-energy log
     python run_visuals.py --telemetry ../BC_Hacks_time_optimized.csv
-    python run_visuals.py --visuals visuals2                         # the older 2-D visualiser
     python run_visuals.py --strategy team_submission.py              # untuned strategy instead
 (--track, --speed and --mute are passed straight through to the visualiser)
 
@@ -38,10 +37,9 @@ def _pop_opt(argv, name, default=None):
 
 
 def main():
-    # Our own options: which visualiser to run and which strategy file drives the cue.
+    # Our own option: which strategy file drives the cue.
     argv = sys.argv[1:]
-    visuals_name = _pop_opt(argv, "--visuals", "visuals12")
-    visuals_name = visuals_name[:-3] if visuals_name.endswith(".py") else visuals_name
+    visuals_name = "visuals12"
     strategy_file = _pop_opt(argv, "--strategy")
     if strategy_file and not os.path.isabs(strategy_file) and not os.path.isfile(strategy_file):
         strategy_file = os.path.join(HERE, strategy_file)
